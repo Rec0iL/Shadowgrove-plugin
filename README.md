@@ -7,13 +7,20 @@ throws a picture as a shadow: on the wall, in a corner or on the ceiling. It run
 engine as the standalone
 [Shadowgrove app](https://github.com/Rec0iL/Shadowgrove), and both open each other's `*.shadowgrove.json`.
 
+![The Lamp step: a mandala thrown over both walls of a corner, the lamp's parts below it](assets/screenshots/lamp.png)
+
+## Download here
+
+**[⬇ Download shadowgrove.wasm](https://github.com/Rec0iL/Shadowgrove-plugin/releases/latest/download/shadowgrove.wasm)**
+(the newest version, about 4.5 MB)
+
+What changed and the checksum are on the [releases page](https://github.com/Rec0iL/Shadowgrove-plugin/releases).
+You need [Meshgrove](https://github.com/DonDavis-vibe/MeshGrove/releases) 0.15 or later (plugin API 0.4).
+Best with 0.17: before it the 3D view goes blank for a moment with every new preview.
+
 ## Install
 
-Needs Meshgrove 0.15 or later (plugin API 0.4). Best with 0.17: before it the 3D view goes blank for a
-moment with every new preview.
-
-1. Download [`shadowgrove.wasm`](https://github.com/Rec0iL/Shadowgrove-plugin/releases/latest/download/shadowgrove.wasm),
-   or build it (below).
+1. Download `shadowgrove.wasm` above, or [build it](#build).
 2. In Meshgrove: **Settings → Plugins → Browse …**, choose `shadowgrove.wasm`. Dropping the file on
    the window works too.
 3. Tick what it may do: putting files into the library, and being used by an assistant. Without the
@@ -29,6 +36,10 @@ moment with every new preview.
 3. **Position:** drag the picture into place. Orange is how far the lamp reaches.
 4. **Print:** make the **test plate first**, it shows which play fits your printer. Then *Make the
    files*: an STL per part, a print list, assembly steps and the project file.
+
+| 1 Picture | 3 Position | 4 Print |
+|---|---|---|
+| ![Eight patterns or your own picture](assets/screenshots/picture.png) | ![Dragging the picture into place round the lamp](assets/screenshots/position.png) | ![The corner lamp with its sizes, and the print settings](assets/screenshots/print.png) |
 
 With magnets, *Only a new shade* makes another picture for a base you already have.
 
