@@ -163,7 +163,7 @@ fn options(ctx: &Ctx) -> Value {
             "frame_tabs": "tabs on the magnet frame that make glueing easier; tab_height, tab_width, tab_thickness: their size",
             "clear_tube": "a bought clear tube holds the LED instead of two printed arms, which throw stripes; tube_outer, tube_inner, tube_length: its size (not on ceilings)",
             "led_spot": "diameter of the glowing spot, only for the preview",
-            "bridges": "ties loose bits, and gives heavy pieces as many bars as they need; min_width: narrower material is thickened",
+            "bridges": "ties loose bits; braces: extra bars for pieces that hold less than load times their own weight (load 1 to 60); min_width: narrower material is thickened",
             "power": "battery (2 x AA) | usb_c",
             "switch_hole, switch_head": "latching push button: 12/14, 16/18, 19/22 or 22/25 mm",
             "magnets": "shades can be swapped",

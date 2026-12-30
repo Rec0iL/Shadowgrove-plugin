@@ -233,6 +233,29 @@ fn a_corner_lamp_takes_the_tube_and_every_tab() {
 }
 
 #[test]
+fn heavy_pieces_get_bars_where_the_user_asks_for_them() {
+    let c = ctx("bars", "en");
+    // Seven branches on wide stems round a tall lamp: each holds about 18 times its weight.
+    let project = json!({
+        "app": "shadowgrove",
+        "spec": {"sides": 0, "half": 99, "led_height": 210, "reach": 0.95, "placement": {"width": 1200}},
+        "source": {"type": "pattern", "kind": "leaves", "seed": 1, "detail": 0.4}
+    });
+    let state = State::of(&serde_json::from_value(project).unwrap());
+    let mut panel = opened(&c, Some(&serde_json::to_string(&state).unwrap()));
+    let bars = |p: &Panel| texts(&p.view()).iter().any(|t| t.contains("share the weight"));
+    let asks = |p: &Panel| serde_json::to_string(&p.view()).unwrap().contains("\"load\"");
+    change(&mut panel, "step", json!(3));
+    assert!(asks(&panel) && !bars(&panel));
+    change(&mut panel, "load", json!(40));
+    assert!(bars(&panel), "{:?}", texts(&panel.view()));
+    whole(&panel, "bars");
+    change(&mut panel, "braces", json!(false));
+    assert!(!asks(&panel) && !bars(&panel));
+    cleanup(&c);
+}
+
+#[test]
 fn a_folder_is_asked_for_once_and_named_in_the_bundle() {
     let c = ctx("folder", "de");
     let mut panel = opened(&c, None);

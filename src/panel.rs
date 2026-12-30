@@ -373,6 +373,7 @@ impl Panel {
             "invert" => s.spec.placement.invert = on,
             "surround" => s.spec.placement.surround = on,
             "bridges" => s.spec.bridges = on,
+            "braces" => s.spec.braces = on,
             "printer" => s.printer = Some(text.into()),
             "only_shade" => s.only_shade = on,
             "print_list" => s.no_list = !on,
@@ -709,16 +710,16 @@ impl Panel {
             1 => say(
                 Level::Warn,
                 tr(
-                    "1 schweres Stück hängt an zu wenig. Mach die Stege breiter (Schritt 4) oder die Wand dicker.",
-                    "1 heavy piece hangs on too little. Make the bridges wider (step 4) or the wall thicker.",
+                    "1 schweres Stück hängt an zu wenig. Mach die Stege breiter oder verlang weniger (Schritt 4), oder die Wand dicker.",
+                    "1 heavy piece hangs on too little. Make the bridges wider or ask for less (step 4), or the wall thicker.",
                 )
                 .into(),
             ),
             n => say(
                 Level::Warn,
                 tf!(
-                    "{} schwere Stücke hängen an zu wenig. Mach die Stege breiter (Schritt 4) oder die Wand dicker.",
-                    "{} heavy pieces hang on too little. Make the bridges wider (step 4) or the wall thicker.",
+                    "{} schwere Stücke hängen an zu wenig. Mach die Stege breiter oder verlang weniger (Schritt 4), oder die Wand dicker.",
+                    "{} heavy pieces hang on too little. Make the bridges wider or ask for less (step 4), or the wall thicker.",
                     n
                 ),
             ),
@@ -1323,10 +1324,24 @@ impl Panel {
         rows.push(row(tr("Dünnste Linie", "Thinnest line"), self.number("min_width")));
         rows.push(row(
             tr("Stege", "Bridges"),
-            check("bridges", tr("Halten lose und schwere Stücke", "Hold loose and heavy pieces"), spec.bridges),
+            check("bridges", tr("Halten lose Stücke", "Hold loose pieces"), spec.bridges),
         ));
         if spec.bridges {
             rows.push(row(tr("Stegbreite", "Bridge width"), self.number("bridge_width")));
+            rows.push(row(
+                tr("Schwere Stücke", "Heavy pieces"),
+                check("braces", tr("Bekommen zusätzliche Stege", "Get extra bars"), spec.braces),
+            ));
+            if spec.braces {
+                rows.push(row(tr("Müssen halten", "Must hold"), self.number("load")));
+                rows.push(row(
+                    "",
+                    small(tr(
+                        "So oft ihr eigenes Gewicht. Weniger: weniger Stege. Mehr: hält mehr Stöße aus.",
+                        "This many times their own weight. Lower: fewer bars. Higher: they bear more knocks.",
+                    )),
+                ));
+            }
         }
         rows.push(row(tr("Spiel", "Play"), self.number("clearance")));
         rows.push(row(
@@ -1529,6 +1544,7 @@ fn number(id: &str) -> Option<Number> {
         "smooth" => n(Bare, 1.0, |s| s.placement.smooth, |s, v| s.placement.smooth = v.round(), |_| (0.0, 30.0)),
         "min_width" => n(Mm, 0.1, |s| s.min_width, |s, v| s.min_width = v, |_| (0.4, 3.0)),
         "bridge_width" => n(Mm, 0.1, |s| s.bridge_width, |s, v| s.bridge_width = v, |_| (0.4, 4.0)),
+        "load" => n(Bare, 1.0, |s| s.load, |s, v| s.load = v.round(), |_| (1.0, 60.0)),
         "clearance" => n(Mm, 0.05, |s| s.clearance, |s, v| s.clearance = v, |_| (0.0, 0.6)),
         _ => None,
     }
