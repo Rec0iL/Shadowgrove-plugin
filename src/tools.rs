@@ -162,6 +162,7 @@ fn options(ctx: &Ctx) -> Value {
             "cover_picture": "none | inlay | glued: the part of a flat picture that the lamp covers, on its cover: in two colours, or as pieces to glue into pockets (not on ceilings)",
             "frame_tabs": "tabs on the magnet frame that make glueing easier; tab_height, tab_width, tab_thickness: their size",
             "clear_tube": "a bought clear tube holds the LED instead of two printed arms, which throw stripes; tube_outer, tube_inner, tube_length: its size (not on ceilings)",
+            "led_kind": "hat (5 mm LED with two legs) | star (1 W LED on a 20 mm star board with its own resistor: brighter; set led_spot to 1; a clear tube needs 23 mm inside)",
             "led_spot": "diameter of the glowing spot, only for the preview",
             "bridges": "ties loose bits; braces: extra bars for pieces that hold less than load times their own weight (load 1 to 60); min_width: narrower material is thickened",
             "power": "battery (2 x AA) | usb_c",

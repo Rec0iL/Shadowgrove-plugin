@@ -5,7 +5,7 @@ use meshgrove_plugin_api::{Bundle, HostInfo, PrinterInfo};
 use serde_json::{Value, json};
 use shadowgrove_core::Spec;
 use shadowgrove_core::patterns::{Pattern, make};
-use shadowgrove_core::spec::{Layout, Mode};
+use shadowgrove_core::spec::{Layout, LedKind, Mode};
 
 use crate::host::Ctx;
 use crate::panel::{Panel, Show, State};
@@ -229,6 +229,21 @@ fn a_corner_lamp_takes_the_tube_and_every_tab() {
     for part in ["Sockel links", "Deckel rechts", "Magnetrahmen links", "Rohrfuß", "LED-Stopfen", "Seite 4"] {
         assert!(stl.iter().any(|n| n.ends_with(&format!(" - {part}.stl"))), "{part} in {stl:?}");
     }
+    cleanup(&c);
+}
+
+#[test]
+fn a_star_led_widens_the_tube_and_gets_its_holder() {
+    let c = ctx("star", "en");
+    let mut panel = opened(&c, None);
+    change(&mut panel, "clear_tube", json!(true));
+    change(&mut panel, "led_kind", json!("star"));
+    let s = &panel.state.spec;
+    assert_eq!((s.led_kind, s.led_spot, s.tube_outer, s.tube_inner), (LedKind::Star, 1.0, 30.0, 26.0));
+    bundle_of(&click(&mut panel, "make"));
+    assert!(files(&c).iter().any(|n| n.ends_with("LED plug.stl")));
+    change(&mut panel, "led_kind", json!("hat"));
+    assert_eq!((panel.state.spec.led_kind, panel.state.spec.led_spot), (LedKind::Hat, 1.6));
     cleanup(&c);
 }
 

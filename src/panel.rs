@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadowgrove_core::patterns::Pattern;
 use shadowgrove_core::shade::{DISC_PLAY, RIM};
-use shadowgrove_core::spec::{CoverPicture, Layout, Mode, Power};
+use shadowgrove_core::spec::{CoverPicture, Layout, LedKind, Mode, Power};
 use shadowgrove_core::{Picture, Spec, base};
 
 use crate::host::Ctx;
@@ -355,6 +355,13 @@ impl Panel {
                 }
             }
             "power" => s.spec.power = if text == "usb_c" { Power::UsbC } else { Power::Battery },
+            "led_kind" => {
+                let star = text == "star";
+                (s.spec.led_kind, s.spec.led_spot) = if star { (LedKind::Star, 1.0) } else { (LedKind::Hat, 1.6) };
+                if star && s.spec.tube_inner < s.spec.bore() {
+                    (s.spec.tube_outer, s.spec.tube_inner) = (30.0, 26.0);
+                }
+            }
             "switch" => {
                 // Heads usual for each hole.
                 let (hole, head) = match text {
@@ -999,6 +1006,25 @@ impl Panel {
                 ),
             ),
             row(
+                "LED",
+                radio(
+                    "led_kind",
+                    &[("hat", "5 mm"), ("star", tr("1-W-Stern", "1 W star"))],
+                    if spec.led_kind == LedKind::Star { "star" } else { "hat" },
+                ),
+            ),
+            row(
+                "",
+                small(if spec.led_kind == LedKind::Star {
+                    tr(
+                        "Eine LED auf einer 20 mm breiten Sternplatine mit eigenem Widerstand (6R8). Heller, mit kleinerem Leuchtpunkt.",
+                        "An LED on a star-shaped board, 20 mm wide, with its own resistor (6R8). Brighter, with a smaller spot.",
+                    )
+                } else {
+                    tr("Eine weit strahlende LED mit zwei Beinchen.", "A wide-angle \"straw hat\" LED with two legs.")
+                }),
+            ),
+            row(
                 tr("Drucktaster", "Push button"),
                 radio("switch", &[("12", "12 mm"), ("16", "16 mm"), ("19", "19 mm"), ("22", "22 mm")], &hole),
             ),
@@ -1054,8 +1080,8 @@ impl Panel {
                 parts.push(row(
                     "",
                     small(tr(
-                        "Gekauftes Acrylrohr, wirft keine Streifen in den Schatten. Je 5 mm stecken in den Haltern.",
-                        "A bought acrylic tube, throws no stripes into the shadow. 5 mm at each end sit in the holders.",
+                        "Gekauftes Acrylrohr, wirft keine Streifen in den Schatten. Unten steckt es 5 mm im Fuß, oben liegt der LED-Halter mit einem Rand auf: dort kommt der Kleber hin.",
+                        "A bought acrylic tube, throws no stripes into the shadow. Its foot holds 5 mm of it, the LED holder rests on its upper edge with a rim: the glue goes there.",
                     )),
                 ));
             }
@@ -1104,7 +1130,9 @@ impl Panel {
                 let size = vec![Node::label("Ø"), self.number("magnet_d"), Node::label("×"), self.number("magnet_h")];
                 parts.push(row(tr("Magnetgröße", "Magnet size"), Node::row(size)));
             }
-            parts.push(row("LED", Node::row(vec![Node::label("Ø"), self.number("led_d")])));
+            if spec.led_kind == LedKind::Hat {
+                parts.push(row(tr("LED-Größe", "LED size"), Node::row(vec![Node::label("Ø"), self.number("led_d")])));
+            }
             parts.push(row(tr("Leuchtpunkt", "Glowing spot"), self.number("led_spot")));
             parts.push(row(
                 "",
@@ -1445,11 +1473,6 @@ fn width_range(s: &Spec) -> (f64, f64) {
     (base::least_half(s).ceil() * 2.0, 240.0)
 }
 
-/// The narrowest a clear tube may be inside: room for the LED, and for its legs beside it.
-fn bore(s: &Spec) -> f64 {
-    (s.led_d + 5.0).max(10.0)
-}
-
 fn number(id: &str) -> Option<Number> {
     use Unit::{Degrees, Mm, None as Bare, Percent};
     let n = |unit, step, get, set, range| Some(Number { get, set, range, unit, step });
@@ -1490,13 +1513,13 @@ fn number(id: &str) -> Option<Number> {
         "tab_width" => n(Mm, 1.0, |s| s.tab_width, |s, v| s.tab_width = v, |s| (4.0, s.tab_room().floor())),
         // Up to the frame's own thickness.
         "tab_thickness" => n(Mm, 0.1, |s| s.tab_thickness, |s, v| s.tab_thickness = v, |_| (0.8, 3.4)),
-        "tube_outer" => n(Mm, 0.5, |s| s.tube_outer, |s, v| s.tube_outer = v, |s| (bore(s) + 1.0, 30.0)),
+        "tube_outer" => n(Mm, 0.5, |s| s.tube_outer, |s, v| s.tube_outer = v, |s| (s.bore() + 1.0, 30.0)),
         "tube_inner" => n(
             Mm,
             0.5,
             |s| s.tube_inner,
             |s, v| s.tube_inner = v,
-            |s| (bore(s), (s.tube_outer - 1.0).max(bore(s) + 0.5)),
+            |s| (s.bore(), (s.tube_outer - 1.0).max(s.bore() + 0.5)),
         ),
         "tube_length" => n(
             Mm,

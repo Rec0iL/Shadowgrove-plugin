@@ -32,7 +32,8 @@ Best with 0.17: before it the 3D view goes blank for a moment with every new pre
 
 1. **Picture:** one of eight patterns, or your own. Dark becomes shadow; bold outlines work best.
    Text in an SVG has to be converted to paths first.
-2. **Lamp:** wall, corner or ceiling, shape and size, batteries or USB-C, the push button.
+2. **Lamp:** wall, corner or ceiling, shape and size, batteries or USB-C, a 5 mm LED or
+   a 1 W star LED, the push button.
 3. **Position:** drag the picture into place. Orange is how far the lamp reaches.
 4. **Print:** make the **test plate first**, it shows which play fits your printer. Then *Make the
    files*: an STL per part, a print list, assembly steps and the project file.

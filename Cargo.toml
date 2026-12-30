@@ -1,7 +1,7 @@
 [package]
 name = "shadowgrove-plugin"
 description = "Shadowgrove as a Meshgrove plugin: lamps whose shade throws a picture as a shadow"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # The engine, shared with the standalone app.
-shadowgrove-core = { git = "https://github.com/Rec0iL/Shadowgrove", rev = "87771ab8111a63cd6dedfbf4bc98f8adac85a6a4" }
+shadowgrove-core = { git = "https://github.com/Rec0iL/Shadowgrove", rev = "6ed8d8fb59cb261d2c2a74401a27865b055ff93b" }
 # The plugin interface of Meshgrove (API 0.4), MIT OR Apache-2.0. For work on both at once put
 #   [patch."<the git address below>"]
 #   meshgrove-plugin-api = { path = "/path/to/MeshGrove/crates/meshgrove-plugin-api" }
