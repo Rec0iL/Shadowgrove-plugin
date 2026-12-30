@@ -16,7 +16,7 @@ shadowgrove-core = { git = "https://github.com/Rec0iL/Shadowgrove", rev = "4d16b
 #   [patch."<the git address below>"]
 #   meshgrove-plugin-api = { path = "/path/to/MeshGrove/crates/meshgrove-plugin-api" }
 # into local-api.toml (not committed); the scripts pass it to cargo.
-meshgrove-plugin-api = { git = "https://github.com/DonDavis-vibe/MeshGrove", tag = "v0.15.0" }
+meshgrove-plugin-api = { git = "https://github.com/DonDavis-vibe/MeshGrove", tag = "v0.17.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Pictures: SVG, and what cameras and browsers save. No fonts: a plugin sees none.
@@ -26,7 +26,7 @@ base64 = "0.23"
 
 # The bindings only for the plugin itself: panel, tools and jobs are plain Rust, tested natively.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-meshgrove-plugin-api = { git = "https://github.com/DonDavis-vibe/MeshGrove", tag = "v0.15.0", features = ["guest"] }
+meshgrove-plugin-api = { git = "https://github.com/DonDavis-vibe/MeshGrove", tag = "v0.17.0", features = ["guest"] }
 
 [profile.dev]
 opt-level = 2
