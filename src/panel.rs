@@ -560,7 +560,7 @@ impl Panel {
             palette: wall::palette(s.show == Show::Lamp),
         });
         let dimensions = facts.filter(|_| whole && s.show == Show::Lamp).map_or(Vec::new(), |f| self.dimensions(f));
-        let mut children = vec![Node::MeshView {
+        let view = Node::MeshView {
             id: "view".into(),
             key: "view".into(),
             revision: self.revision,
@@ -573,11 +573,10 @@ impl Panel {
             caption,
             fit_model: true,
             dimensions,
-        }];
-        if let Some(f) = facts {
-            children.push(self.strip(f));
-        }
-        Node::column(children)
+        };
+        let Some(f) = facts else { return view };
+        // One row of parts in a window of usual height; the rest scrolls, the border can be dragged.
+        Node::Split { vertical: true, ratio: 0.77, first: Box::new(view), second: Box::new(self.strip(f)) }
     }
 
     /// The lamp's width, which can be typed anew, and how far it stands out.
@@ -626,7 +625,7 @@ impl Panel {
             let selected = self.selected == Some(i);
             tiles.push(tile(format!("part:{i}"), format!("part:{i}"), selected, part_name(&r.name), weight(r.grams)));
         }
-        Node::row(tiles)
+        Node::Scroll { max_height: None, children: vec![Node::row(tiles)] }
     }
 
     // ---- the right side
