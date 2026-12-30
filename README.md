@@ -12,7 +12,8 @@ engine as the standalone
 Needs Meshgrove 0.15 or later (plugin API 0.4). Best with 0.17: before it the 3D view goes blank for a
 moment with every new preview.
 
-1. Build it (below) or take a finished `shadowgrove.wasm`.
+1. Download [`shadowgrove.wasm`](https://github.com/Rec0iL/Shadowgrove-plugin/releases/latest/download/shadowgrove.wasm),
+   or build it (below).
 2. In Meshgrove: **Settings → Plugins → Browse …**, choose `shadowgrove.wasm`. Dropping the file on
    the window works too.
 3. Tick what it may do: putting files into the library, and being used by an assistant. Without the
