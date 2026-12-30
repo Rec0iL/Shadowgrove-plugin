@@ -1,0 +1,43 @@
+[package]
+name = "shadowgrove-plugin"
+description = "Shadowgrove as a Meshgrove plugin: lamps whose shade throws a picture as a shadow"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The engine, shared with the standalone app.
+shadowgrove-core = { git = "https://github.com/Rec0iL/Shadowgrove", rev = "4d16b3b538829031eca1e7264abdf3ff7e8470b3" }
+# The plugin interface of Meshgrove (API 0.4), MIT OR Apache-2.0. For work on both at once put
+#   [patch."<the git address below>"]
+#   meshgrove-plugin-api = { path = "/path/to/MeshGrove/crates/meshgrove-plugin-api" }
+# into local-api.toml (not committed); the scripts pass it to cargo.
+meshgrove-plugin-api = { git = "https://github.com/DonDavis-vibe/MeshGrove", tag = "v0.15.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Pictures: SVG, and what cameras and browsers save. No fonts: a plugin sees none.
+resvg = { version = "0.51", default-features = false, features = ["raster-images", "svgz"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.23"
+
+# The bindings only for the plugin itself: panel, tools and jobs are plain Rust, tested natively.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+meshgrove-plugin-api = { git = "https://github.com/DonDavis-vibe/MeshGrove", tag = "v0.15.0", features = ["guest"] }
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

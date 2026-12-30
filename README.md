@@ -1,0 +1,53 @@
+<p align="center"><img src="branding/banner.jpg" alt="Shadowgrove"></p>
+
+# <img src="branding/icon.svg" width="36" alt=""> Shadowgrove for Meshgrove
+
+A [Meshgrove](https://github.com/DonDavis-vibe/MeshGrove) plugin that makes lamps to print whose shade
+throws a picture as a shadow: on the wall, in a corner or on the ceiling. It runs on the same
+engine as the standalone
+[Shadowgrove app](https://github.com/Rec0iL/Shadowgrove), and both open each other's `*.shadowgrove.json`.
+
+## Install
+
+Needs a Meshgrove with plugin API 0.4 (0.15 or later).
+
+1. Build it (below) or take a finished `shadowgrove.wasm`.
+2. In Meshgrove: **Settings → Plugins → Browse …**, choose `shadowgrove.wasm`. Dropping the file on
+   the window works too.
+3. Tick what it may do: putting files into the library, and being used by an assistant. Without the
+   first the panel still shows everything, but cannot save.
+4. Open the panel from the **Plugins** menu, or open an SVG, PNG, JPG, WebP or a Shadowgrove
+   project with it.
+
+## Use
+
+1. **Picture:** one of eight patterns, or your own. Dark becomes shadow; bold outlines work best.
+   Text in an SVG has to be converted to paths first.
+2. **Lamp:** wall, corner or ceiling, shape and size, batteries or USB-C, the push button.
+3. **Position:** drag the picture into place. Orange is how far the lamp reaches.
+4. **Print:** make the **test plate first**, it shows which play fits your printer. Then *Make the
+   files*: an STL per part, a print list, assembly steps and the project file.
+
+With magnets, *Only a new shade* makes another picture for a base you already have.
+
+An assistant gets four tools: `options`, `preview`, `generate` and `test_print`. What it makes
+always waits in Meshgrove's review.
+
+## Build
+
+```bash
+rustup target add wasm32-wasip2
+scripts/build.sh     # → target/plugin/shadowgrove.wasm
+scripts/check.sh     # format, clippy, tests and the build
+```
+
+`Cargo.toml` pins the engine to a commit of the Shadowgrove repository; a new engine version means a
+new commit there. To work on the plugin interface at the same time, see the note in `Cargo.toml` on
+`local-api.toml` (not committed).
+
+The tiles of step 1 are drawn from the engine's patterns:
+`cargo test draw_the_tiles -- --ignored`.
+
+## License
+
+MIT or Apache-2.0, as you like.

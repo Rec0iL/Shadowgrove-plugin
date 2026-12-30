@@ -1,0 +1,6 @@
+target/
+/out
+# A local checkout of the plugin API.
+/local-api.toml
+# Notes of the work on it.
+/tasks/
