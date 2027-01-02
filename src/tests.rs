@@ -5,11 +5,12 @@ use meshgrove_plugin_api::{Bundle, HostInfo, PrinterInfo};
 use serde_json::{Value, json};
 use shadowgrove_core::Spec;
 use shadowgrove_core::patterns::{Pattern, make};
-use shadowgrove_core::spec::{Layout, LedKind, Mode};
+use shadowgrove_core::spec::{Cells, Layout, LedKind, Mode, Power, SwitchKind};
 
 use crate::host::Ctx;
+use crate::layers::Joins;
 use crate::panel::{Panel, Show, State};
-use crate::project::{KINDS, Project, Source, kind_id, lay, start};
+use crate::project::{Font, KINDS, Project, Source, kind_id, lay, start};
 use crate::{picture, preview, tools, wall};
 
 /// A black house on nothing, wider than high.
@@ -76,11 +77,15 @@ fn opened(c: &Ctx, state: Option<&str>) -> Panel {
     panel
 }
 
-fn pick(panel: &mut Panel, name: &str, bytes: &[u8]) -> Vec<Effect> {
+fn pick_as(panel: &mut Panel, id: &str, name: &str, bytes: &[u8]) -> Vec<Effect> {
     let path = panel.ctx.data.join("picked").join(name);
     std::fs::write(&path, bytes).unwrap();
     let path = path.to_string_lossy().into_owned();
-    send(panel, Event::FilePicked { id: "picture".into(), name: name.into(), path })
+    send(panel, Event::FilePicked { id: id.into(), name: name.into(), path })
+}
+
+fn pick(panel: &mut Panel, name: &str, bytes: &[u8]) -> Vec<Effect> {
+    pick_as(panel, "picture", name, bytes)
 }
 
 fn bundle_of(effects: &[Effect]) -> Bundle {
@@ -168,6 +173,7 @@ fn the_panel_makes_a_lamp_into_the_library() {
     let mut panel = opened(&c, None);
     assert!(panel.preview.is_some());
     change(&mut panel, "name", json!("Our tree: 1/2"));
+    change(&mut panel, "magnets", json!(true));
     let bundle = bundle_of(&click(&mut panel, "make"));
     assert_eq!(bundle.folder.as_deref(), Some("Shadowgrove/Our tree- 1-2"));
     let names = files(&c);
@@ -192,6 +198,7 @@ fn the_panel_makes_a_lamp_into_the_library() {
 fn a_picture_on_the_cover_goes_with_the_shade() {
     let c = ctx("cover", "en");
     let mut panel = opened(&c, None);
+    change(&mut panel, "magnets", json!(true));
     for (id, value) in [("blackout", json!(true)), ("frame_tabs", json!(true)), ("cover_picture", json!("glued"))] {
         change(&mut panel, id, value);
     }
@@ -211,7 +218,7 @@ fn a_corner_lamp_takes_the_tube_and_every_tab() {
     let c = ctx("corner", "de");
     let mut panel = opened(&c, None);
     change(&mut panel, "mode", json!("corner"));
-    for id in ["clear_tube", "frame_tabs"] {
+    for id in ["magnets", "clear_tube", "frame_tabs"] {
         change(&mut panel, id, json!(true));
     }
     for (id, value) in [("viewer", 3000), ("tab_height", 8), ("tab_width", 40), ("tab_thickness", 2)] {
@@ -223,7 +230,7 @@ fn a_corner_lamp_takes_the_tube_and_every_tab() {
     change(&mut panel, "step", json!(1));
     whole(&panel, "corner");
     let fields = serde_json::to_string(&panel.view()).unwrap();
-    assert!(!fields.contains("\"sides\"") && !fields.contains("\"hidden\""), "a corner lamp is always a diamond");
+    assert!(fields.contains("\"selected\":\"diamond\"") && !fields.contains("\"hidden\""), "it starts as a diamond");
     bundle_of(&click(&mut panel, "make"));
     let stl: Vec<_> = files(&c).into_iter().filter(|n| n.ends_with(".stl")).collect();
     for part in ["Sockel links", "Deckel rechts", "Magnetrahmen links", "Rohrfuß", "LED-Stopfen", "Seite 4"] {
@@ -244,6 +251,94 @@ fn a_star_led_widens_the_tube_and_gets_its_holder() {
     assert!(files(&c).iter().any(|n| n.ends_with("LED plug.stl")));
     change(&mut panel, "led_kind", json!("hat"));
     assert_eq!((panel.state.spec.led_kind, panel.state.spec.led_spot), (LedKind::Hat, 1.6));
+    cleanup(&c);
+}
+
+#[test]
+fn every_kind_of_switch_and_socket_can_be_set() {
+    let c = ctx("switch", "en");
+    let mut panel = opened(&c, None);
+    change(&mut panel, "step", json!(1));
+    change(&mut panel, "switch", json!("6"));
+    change(&mut panel, "switch_hole", json!(5.2));
+    let s = &panel.state.spec;
+    assert!((s.switch_hole - 5.2).abs() < 1e-9 && (s.switch_head - 9.2).abs() < 1e-9, "the head goes along");
+    whole(&panel, "a small toggle switch");
+    change(&mut panel, "switch_kind", json!("slot"));
+    for (id, value) in [("slot_width", 13.0), ("slot_height", 8.5), ("slot_rim", 1.0)] {
+        change(&mut panel, id, json!(value));
+    }
+    change(&mut panel, "power", json!("usb_c"));
+    for (id, width) in [("board_20", 20.0), ("plate", 20.0), ("board_21", 21.5)] {
+        change(&mut panel, "usb", json!(id));
+        assert_eq!(panel.state.spec.usb_width, width);
+        whole(&panel, id);
+        let chosen = |n: &Node| matches!(n, Node::Radio { id: i, selected, .. } if i == "usb" && selected == id);
+        assert!(panel.view().root.walk().into_iter().any(chosen), "{id} is shown as chosen");
+    }
+    let s = &panel.state.spec;
+    assert_eq!((s.switch_kind, s.slot_width, s.slot_height, s.slot_rim), (SwitchKind::Slot, 13.0, 8.5, 1.0));
+    bundle_of(&click(&mut panel, "make"));
+    let guide = files(&c).into_iter().find(|n| n.ends_with("ASSEMBLY.md")).unwrap();
+    let guide = std::fs::read_to_string(c.out.join(guide)).unwrap();
+    assert!(guide.contains("13 x 8.5 mm cutout") && guide.contains("21.5 x 12.5 mm"), "{guide}");
+    cleanup(&c);
+}
+
+/// A star of six lines, each point a little longer or shorter than it should be.
+fn crooked_star() -> String {
+    let at = |k: u32| {
+        let (s, c) = (f64::from(k % 6) / 6.0 * std::f64::consts::TAU).sin_cos();
+        let r = 250.0 * (1.0 + 0.012 * f64::from(7 * (k % 6) + 1).sin());
+        format!("{:.2} {:.2}", 300.0 + r * s, 300.0 - r * c)
+    };
+    let lines: String = (0..6).map(|k| format!("M{}L{}", at(k), at(k + 2))).collect();
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600"><path d="{lines}" stroke="#000" stroke-width="36" stroke-linecap="round"/></svg>"##
+    )
+}
+
+#[test]
+fn a_crooked_star_is_evened_out_unless_the_user_wants_it_as_drawn() {
+    // Share of the dark that has nothing opposite it, a sixth of a turn on.
+    let unlike = |p: &shadowgrove_core::Picture| {
+        let (mx, my) = ((p.w - 1) as f64 / 2.0, (p.h - 1) as f64 / 2.0);
+        let (s, c) = (std::f64::consts::TAU / 6.0).sin_cos();
+        let (mut dark, mut bad) = (0.0, 0.0);
+        for (i, _) in p.ink.iter().enumerate().filter(|(_, v)| **v > 0.5) {
+            let (x, y) = ((i % p.w) as f64 - mx, (i / p.w) as f64 - my);
+            let (u, v) = ((mx + x * c - y * s).round(), (my + x * s + y * c).round());
+            dark += 1.0;
+            let there = u >= 0.0 && v >= 0.0 && u < p.w as f64 && v < p.h as f64;
+            bad += f64::from(u8::from(!there || p.ink[v as usize * p.w + u as usize] < 0.35));
+        }
+        bad / dark
+    };
+    let star = crooked_star();
+    let [even, drawn] = [false, true].map(|as_drawn| picture::read(star.as_bytes(), as_drawn).unwrap());
+    assert!(even.uneven && drawn.uneven && !picture::read(HOUSE.as_bytes(), false).unwrap().uneven);
+    assert!(unlike(&even.picture) < 0.008, "{}", unlike(&even.picture));
+    assert!(unlike(&drawn.picture) > 0.02, "{}", unlike(&drawn.picture));
+
+    let c = ctx("even", "de");
+    let mut panel = opened(&c, None);
+    let asks =
+        |p: &Panel| p.view().root.walk().into_iter().any(|n| matches!(n, Node::Checkbox { id, .. } if id == "even"));
+    pick(&mut panel, "house.svg", HOUSE.as_bytes());
+    assert!(!asks(&panel));
+    pick(&mut panel, "star.svg", star.as_bytes());
+    assert!(asks(&panel));
+    assert_eq!(panel.state.source.load().unwrap().picture, even.picture);
+    let _ = panel.event(Event::Changed { id: "even".into(), value: json!(false) });
+    assert!(asks(&panel), "also while the preview is worked out");
+    change(&mut panel, "even", json!(true));
+    change(&mut panel, "even", json!(false));
+    assert!(asks(&panel), "it can be switched on again");
+    assert_eq!(panel.state.source.load().unwrap().picture, drawn.picture);
+    // The project file keeps it, by the name the app uses.
+    let file = Project::new("", &panel.state.spec, &panel.state.source).file().unwrap();
+    assert!(file.contains("\"as_drawn\":true"));
+    assert_eq!(Project::parse(&file).unwrap().source.load().unwrap().picture, drawn.picture);
     cleanup(&c);
 }
 
@@ -300,6 +395,7 @@ fn every_kind_of_lamp_goes_through_every_step() {
                 let c = ctx(&format!("steps-{mode}"), language);
                 let mut panel = opened(&c, None);
                 change(&mut panel, "mode", json!(mode));
+                change(&mut panel, "magnets", json!(true));
                 for kind in ["tree", "forest"] {
                     click(&mut panel, &format!("kind:{kind}"));
                     for sides in ["0", "3", "4"] {
@@ -331,7 +427,7 @@ fn every_kind_of_lamp_goes_through_every_step() {
 fn contrast(spec: &Spec, source: &Source, ground: f64, far: f64) -> (f64, f64) {
     let p = Project::new("", spec, source);
     let l = preview::lamp(&p, Some(0.3)).unwrap();
-    let pic = source.load().unwrap().prepared(&p.spec.placement);
+    let pic = source.load().unwrap().picture.prepared(&p.spec.placement);
     let sheets = wall::sheets(&l.spec, &l.facts.reach, &l.parts);
     let (mut dark, mut lit) = ((0.0, 0u32), (0.0, 0u32));
     for sheet in &sheets {
@@ -360,7 +456,7 @@ fn contrast(spec: &Spec, source: &Source, ground: f64, far: f64) -> (f64, f64) {
 fn the_wall_in_the_preview_shows_the_picture_the_right_way_round() {
     // A shape with nothing the same left and right or above and below.
     let flag = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 5h12v90h-12zM22 5h65v30h-65z"/></svg>"#;
-    let source = Source::data_url("flag.svg", flag.as_bytes());
+    let source = Source::data_url("flag.svg", flag.as_bytes(), false);
     let mut spec = Spec::default();
     spec.placement.width = 700.0;
     let (dark, lit) = contrast(&spec, &source, 60.0, 420.0);
@@ -380,17 +476,17 @@ fn the_wall_in_the_preview_shows_the_picture_the_right_way_round() {
 
 #[test]
 fn pictures_are_read_as_the_app_reads_them() {
-    let p = picture::read(HOUSE.as_bytes()).unwrap();
+    let p = picture::read(HOUSE.as_bytes(), false).unwrap().picture;
     // 200 by 140 units at 4 px each, with a pixel of border.
     assert!((800..=804).contains(&p.w) && (560..=564).contains(&p.h), "{} x {}", p.w, p.h);
     let mid = p.ink[p.h / 2 * p.w + p.w / 2];
     assert!(mid > 0.99 && p.ink[0] < 0.01, "dark house {mid}, light corner");
     // Drawn in white on nothing it is meant as a silhouette.
     let white = HOUSE.replace("<path", "<path fill='#fff'");
-    assert_eq!(picture::read(white.as_bytes()).unwrap(), p);
+    assert_eq!(picture::read(white.as_bytes(), false).unwrap().picture, p);
     // The same through a PNG.
     let rgb: Vec<u8> = p.ink.iter().flat_map(|v| [255 - (v * 255.0) as u8; 3]).collect();
-    let q = picture::read(&picture::png(p.w, p.h, &rgb)).unwrap();
+    let q = picture::read(&picture::png(p.w, p.h, &rgb), false).unwrap().picture;
     assert!(q.w.abs_diff(p.w) <= 2 && q.h.abs_diff(p.h) <= 2);
 }
 
@@ -501,10 +597,21 @@ fn every_text_is_there_in_both_languages() {
     let c = ctx("languages", "de");
     let mut panel = opened(&c, None);
     click(&mut panel, "more");
-    let same = ["Mandala", "Skyline", "Name", "LED", "USB-C", "Tiny", "Kobra", "Ø", "×", ""];
+    let same = ["Mandala", "Skyline", "Name", "LED", "USB-C", "Tiny", "Kobra", "Elegant", "Abc", "Ø", "×", ""];
     let mut seen = 0;
-    for mode in ["wall", "corner", "ceiling"] {
+    for (id, value) in [("led_kind", "star"), ("cover_picture", "inlay")] {
+        change(&mut panel, id, json!(value));
+    }
+    change(&mut panel, "regular", json!(false));
+    for (mode, sides) in [("wall", "4"), ("corner", "0"), ("ceiling", "4")] {
         change(&mut panel, "mode", json!(mode));
+        change(&mut panel, "sides", json!(sides));
+        // One more picture each time: a text, then a pattern in its place.
+        click(&mut panel, "add_text");
+        if mode == "corner" {
+            click(&mut panel, "kind:mandala");
+        }
+        change(&mut panel, "words", json!("Abc"));
         for layout in ["flat", "ring"] {
             change(&mut panel, "layout", json!(layout));
             for part in [None, Some("part:0")] {
@@ -520,7 +627,7 @@ fn every_text_is_there_in_both_languages() {
                         same.contains(&t)
                             || t.chars().all(|c| !c.is_alphabetic())
                             || t.ends_with(" mm")
-                            || t.ends_with(" AA")
+                            || t.ends_with("AA")
                     };
                     assert!(d != e || neutral(d), "{d:?} is the same in both languages");
                 }
@@ -565,7 +672,7 @@ fn files_open_in_the_panel() {
     // What the standalone app saves: every field of the spec, and the picture as a data URL.
     let mut spec = json!(Spec::default());
     spec["sides"] = json!(6);
-    let Source::Image { url, .. } = Source::data_url("h.svg", HOUSE.as_bytes()) else { unreachable!() };
+    let Source::Image { url, .. } = Source::data_url("h.svg", HOUSE.as_bytes(), false) else { unreachable!() };
     let file = json!({"app": "shadowgrove", "version": 1, "spec": spec, "source": {"type": "image", "name": "h.svg", "url": url}});
     let panel = opened(&c, Some(&state(crate::open("a.shadowgrove.json", file.to_string().as_bytes()).unwrap())));
     assert_eq!(panel.state.spec.sides, 6);
@@ -604,13 +711,337 @@ fn the_tools_answer_and_their_jobs_make_files() {
     let (_, bundle, _) = call("test_print", json!({"switch_hole": 16})).unwrap();
     let job = bundle.unwrap().job.unwrap();
     crate::jobs::run(&job.kind, &job.params.to_string(), &c).unwrap();
-    assert!(std::fs::read_to_string(c.out.join("Test print.md")).unwrap().contains("push button (16 mm)"));
+    assert!(std::fs::read_to_string(c.out.join("Test print.md")).unwrap().contains("the switch (16 mm)"));
     for (args, says) in [
-        (json!({}), "svg, pattern or project"),
+        (json!({}), "svg, pattern, text, pictures or project"),
         (json!({"svg": "<svg"}), "could not be read"),
         (json!({"pattern": {"kind": "tree"}, "spec": {"placement": {"wdith": 5}}}), "wdith"),
         (json!({"pattern": {"kind": "cat"}}), "pattern"),
         (json!({"pattern": {"kind": "tree"}, "spec": {"half": "wide"}}), "spec"),
+    ] {
+        let e = call("generate", args.clone()).unwrap_err();
+        assert!(matches!(&e, tools::ToolError::Invalid(t) if t.contains(says)), "{args}: {e:?}");
+    }
+    cleanup(&c);
+}
+
+const FONT: &[u8] = include_bytes!("../assets/fonts/serif.ttf");
+
+#[test]
+fn several_pictures_go_on_one_lamp() {
+    let c = ctx("several", "en");
+    let mut panel = opened(&c, None);
+    change(&mut panel, "surround", json!(true));
+    let one = panel.preview.clone();
+    // Two files at once come as one event each.
+    for name in ["a.svg", "b.svg"] {
+        pick_as(&mut panel, "add", name, HOUSE.as_bytes());
+    }
+    click(&mut panel, "add_text");
+    change(&mut panel, "words", json!("Ida & <Ö>\nOma"));
+    whole(&panel, "four pictures");
+    let labels = |p: &Panel| p.state.all().iter().map(|l| l.source.label()).collect::<Vec<_>>();
+    assert_eq!(labels(&panel), ["Tree", "a", "b", "Ida & <Ö> Oma"]);
+    assert_ne!(panel.preview, one);
+    let all = panel.state.all();
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!((a.placement.on.x, a.placement.on.y), (b.placement.on.x, b.placement.on.y), "side by side");
+        }
+    }
+    // Which one is worked on changes nothing of the lamp.
+    let key = panel.preview.clone();
+    click(&mut panel, "layer:1");
+    assert_eq!((&panel.preview, panel.state.pile.below), (&key, 1));
+    change(&mut panel, "joins", json!("cuts"));
+    assert_ne!(panel.preview, key);
+    assert_eq!(panel.state.all()[1].placement.joins, Joins::Cuts);
+    // To the very back: it now says that all round is dark.
+    click(&mut panel, "down");
+    assert_eq!(labels(&panel), ["a", "Tree", "b", "Ida & <Ö> Oma"]);
+    let around = |p: &Panel| p.state.all().iter().map(|l| l.placement.on.surround).collect::<Vec<_>>();
+    assert_eq!(around(&panel), [true, false, false, false]);
+    click(&mut panel, "remove");
+    assert_eq!((labels(&panel).len(), &around(&panel)[..]), (3, &[true, false, false][..]));
+    whole(&panel, "the lowest removed");
+    change(&mut panel, "surround", json!(false));
+    assert_eq!(around(&panel), [false; 3]);
+
+    // One that cannot be read goes again, and the rest stays as it was.
+    let before = panel.state.clone();
+    let e = pick_as(&mut panel, "add", "bad.png", b"\x89PNG nope");
+    assert!(e.iter().any(|e| matches!(e, Effect::Toast { text, .. } if text.contains("could not be read"))), "{e:?}");
+    assert_eq!(panel.state, before);
+    let e = pick(&mut panel, "bad.png", b"\x89PNG nope");
+    assert!(e.iter().any(|e| matches!(e, Effect::Toast { .. })));
+    assert_eq!(panel.state, before);
+
+    // On the wall a click picks the one under it, and a drag moves only that one.
+    let last = panel.state.all()[2].placement.on.clone();
+    let Some((w, h)) = panel.view().root.walk().into_iter().find_map(|n| match n {
+        Node::Canvas(c) => Some((c.width, c.height)),
+        _ => None,
+    }) else {
+        panic!("no canvas")
+    };
+    let at = [w / 2.0 + last.x as f32, h / 2.0 - last.y as f32];
+    click(&mut panel, "layer:0");
+    let event = |change| Event::Canvas { id: "wall".into(), change };
+    send(&mut panel, event(CanvasChange::Click { x: at[0], y: at[1], shape: None }));
+    assert_eq!(panel.state.pile.below, 2);
+    send(&mut panel, event(CanvasChange::Drag { from: at, to: [at[0] - 15.0, at[1]] }));
+    let now = panel.state.all();
+    assert!((now[2].placement.on.x - last.x + 15.0).abs() < 1e-3);
+    assert_eq!(now[..2], before.all()[..2]);
+
+    // After a restart all of them are there, and so they are in the project file.
+    let again = Panel::new(Some(&panel.snapshot()), c.clone());
+    assert_eq!((&again.state, &again.preview), (&panel.state, &panel.preview));
+    bundle_of(&click(&mut panel, "make"));
+    let name = files(&c).into_iter().find(|n| n.ends_with(".shadowgrove.json")).unwrap();
+    let p = Project::parse(&std::fs::read_to_string(c.out.join(name)).unwrap()).unwrap();
+    let back = opened(&c, Some(&serde_json::to_string(&State::of(&p)).unwrap()));
+    assert_eq!(back.project().whole(900.0).unwrap(), panel.project().whole(900.0).unwrap());
+
+    // No more than fit.
+    for _ in 0..12 {
+        click(&mut panel, "add_text");
+    }
+    assert_eq!(panel.state.all().len(), crate::layers::MOST);
+    let e = pick_as(&mut panel, "add", "c.svg", HOUSE.as_bytes());
+    assert!(matches!(&e[..], [Effect::Toast { .. }]) && panel.state.all().len() == crate::layers::MOST);
+    whole(&panel, "twelve");
+    cleanup(&c);
+}
+
+#[test]
+fn a_project_of_the_app_comes_and_goes_with_everything_in_it() {
+    use base64::Engine as _;
+    let c = ctx("there-and-back", "en");
+    let font = format!("data:font/ttf;base64,{}", base64::engine::general_purpose::STANDARD.encode(FONT));
+    let Source::Image { url, .. } = Source::data_url("h.svg", HOUSE.as_bytes(), false) else { unreachable!() };
+    let place = |x: i32, joins: &str| {
+        json!({"layout": "flat", "x": x, "y": 90, "width": 200, "rotation": 15, "ring_height": 230, "ring_repeat": 1,
+               "invert": false, "surround": false, "threshold": 0.5, "smooth": 0, "joins": joins})
+    };
+    let mut spec = json!(Spec::default());
+    spec["placement"] = place(-50, "either");
+    let app = json!({
+        "app": "shadowgrove", "version": 1, "spec": spec,
+        "source": {"type": "text", "text": "Ida", "font": "script", "own": {"name": "Mine", "url": font}},
+        "others": [
+            {"source": {"type": "image", "name": "h.svg", "url": url}, "placement": place(10, "adds")},
+            {"source": {"type": "text", "text": "Hallo", "font": "stencil"}, "placement": place(70, "covers")},
+        ],
+        "below": 1
+    });
+    let p = Project::parse(&app.to_string()).unwrap();
+    let all = p.all();
+    let ways: Vec<_> = all.iter().map(|l| (l.source.label(), l.placement.joins, l.placement.on.x)).collect();
+    let want = [("h", Joins::Adds, 10.0), ("Ida", Joins::Either, -50.0), ("Hallo", Joins::Covers, 70.0)];
+    assert_eq!(ways, want.map(|(l, j, x)| (l.to_owned(), j, x)));
+    // As the app wrote it, through the panel, where fonts and pictures are files.
+    let panel = opened(&c, Some(&serde_json::to_string(&State::of(&p)).unwrap()));
+    assert!(panel.snapshot().len() < 8000);
+    let out: Value = serde_json::from_str(&panel.project().file().unwrap()).unwrap();
+    // 230 and 230.0 are the same number to the app.
+    fn plain(v: &Value) -> Value {
+        match v {
+            Value::Number(n) => json!(n.as_f64()),
+            Value::Array(a) => a.iter().map(plain).collect(),
+            Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), plain(v))).collect(),
+            v => v.clone(),
+        }
+    }
+    for field in ["source", "others", "below"] {
+        assert_eq!(plain(&out[field]), plain(&app[field]), "{field}");
+    }
+    assert_eq!(plain(&out["spec"]["placement"]), plain(&app["spec"]["placement"]));
+    assert!(out.get("joins").is_none());
+
+    // Nothing from outside may name a file on this computer, or be too much.
+    let bad = |change: fn(&mut Value)| {
+        let mut v = app.clone();
+        change(&mut v);
+        Project::parse(&v.to_string()).is_err()
+    };
+    assert!(bad(|v| v["others"][0]["source"] = json!({"type": "image", "name": "x", "path": "/etc/hostname"})));
+    assert!(bad(|v| v["source"]["own"] = json!({"name": "x", "path": "/etc/hostname"})));
+    assert!(bad(|v| v["source"]["text"] = json!("  ")));
+    assert!(bad(|v| v["source"]["text"] = json!("x".repeat(201))));
+    let mut many = app.clone();
+    many["others"] = json!(vec![app["others"][0].clone(); 30]);
+    many["below"] = json!(99);
+    let many = Project::parse(&many.to_string()).unwrap();
+    assert_eq!((many.all().len(), many.pile.below), (12, 11));
+
+    // A corner lamp from before there were other shapes stays a diamond, in a file and in the panel's own state.
+    let mut old = json!(Spec::default());
+    old["mode"] = json!("corner");
+    old["sides"] = json!(6);
+    old.as_object_mut().unwrap().remove("pointed");
+    let source = json!({"type": "pattern", "kind": "tree", "seed": 1, "detail": 0.4});
+    let file = json!({"app": "shadowgrove", "version": 1, "spec": old, "source": source}).to_string();
+    let spec = Project::parse(&file).unwrap().spec;
+    assert!(spec.pointed && spec.sides == 4);
+    let panel = opened(&c, Some(&json!({"spec": old, "source": source}).to_string()));
+    assert!(panel.state.spec.pointed && panel.state.spec.sides == 4);
+    old["pointed"] = json!(false);
+    let file = json!({"app": "shadowgrove", "version": 1, "spec": old, "source": source}).to_string();
+    assert_eq!(Project::parse(&file).unwrap().spec.sides, 6, "one of today keeps its shape");
+    cleanup(&c);
+}
+
+#[test]
+fn texts_are_drawn_in_every_font() {
+    let c = ctx("texts", "en");
+    let mut seen = Vec::new();
+    for (font, id) in Font::ALL {
+        let r = Source::text("Müßig ÄÖ", font).load().unwrap();
+        assert!(!r.lacks && r.em > 50.0 && r.tall() < 0.6, "{id}: {} {}", r.em, r.tall());
+        let dark = r.picture.ink.iter().filter(|v| **v > 0.5).count() as f64 / r.picture.ink.len() as f64;
+        assert!((0.1..0.8).contains(&dark), "{id}: {dark}");
+        assert!(!seen.contains(&r.picture), "{id} looks like another one");
+        seen.push(r.picture.clone());
+    }
+    assert!(Source::text("\u{3042}", Font::Plain).load().is_err(), "nothing to draw");
+    assert!(Source::text("A\u{3042}", Font::Plain).load().unwrap().lacks);
+    let two = Source::text("Ida\nOma", Font::Serif).load().unwrap();
+    assert!(two.tall() > 0.7, "two lines: {}", two.tall());
+
+    let mut panel = opened(&c, None);
+    click(&mut panel, "write");
+    change(&mut panel, "words", json!("Ida"));
+    // Its letters keep their size, whatever is written.
+    let size = |p: &Panel| {
+        let r = p.state.source.load().unwrap();
+        p.state.spec.placement.width * r.em / r.picture.w as f64
+    };
+    let was = size(&panel);
+    change(&mut panel, "words", json!("Ida und Oma Hilde"));
+    change(&mut panel, "font", json!("stencil"));
+    assert!((size(&panel) - was).abs() < 1e-6);
+    change(&mut panel, "words", json!("   "));
+    assert_eq!(panel.project().title(), "Lamp Ida und Oma Hilde", "an empty field leaves the last one");
+    whole(&panel, "a text");
+    // A font of one's own, and files that are none.
+    for (bytes, says) in
+        [(&b"wOF2 and so on"[..], "TTF or OTF"), (b"nope", "could not be read"), (b"", "could not be read")]
+    {
+        let e = pick_as(&mut panel, "font", "x.ttf", bytes);
+        assert!(matches!(&e[..], [Effect::Toast { text, .. }] if text.contains(says)), "{e:?}");
+        whole(&panel, says);
+    }
+    pick_as(&mut panel, "font", "Mine.ttf", FONT);
+    let own = |p: &Panel| matches!(&p.state.source, Source::Text { own: Some(o), .. } if o.name == "Mine");
+    assert!(own(&panel) && texts(&panel.view()).contains(&"Mine".to_owned()));
+    change(&mut panel, "words", json!("A\u{3042}"));
+    assert!(texts(&panel.view()).iter().any(|t| t.contains("lacks some letters")));
+    change(&mut panel, "font", json!("plain"));
+    assert!(!own(&panel));
+    cleanup(&c);
+}
+
+#[test]
+fn every_shape_works_everywhere_in_any_size() {
+    std::thread::scope(|scope| {
+        for mode in ["wall", "corner", "ceiling"] {
+            scope.spawn(move || {
+                let c = ctx(&format!("shapes-{mode}"), "en");
+                let mut panel = opened(&c, None);
+                change(&mut panel, "mode", json!(mode));
+                change(&mut panel, "step", json!(1));
+                for sides in ["diamond", "4", "0", "3", "5", "6", "7", "8"] {
+                    // Several changes for one preview.
+                    let _ = panel.event(Event::Changed { id: "regular".into(), value: json!(true) });
+                    change(&mut panel, "sides", json!(sides));
+                    let s = &panel.state.spec;
+                    assert_eq!((s.sides, s.pointed), (sides.parse().unwrap_or(4), sides == "diamond"));
+                    whole(&panel, &format!("{mode} {sides}"));
+                    let _ = panel.event(Event::Changed { id: "regular".into(), value: json!(false) });
+                    let _ = panel.event(Event::Changed { id: "free_width".into(), value: json!(150) });
+                    change(&mut panel, "free_height", json!(190));
+                    let after = format!("{mode} {sides} stretched");
+                    whole(&panel, &after);
+                    // The fields show what is built. A triangle needs more height for what is in its base.
+                    let [is, shown] = [panel.project().spec.size(), panel.state.spec.size()];
+                    assert!((0..2).all(|k| (is[k] - shown[k]).abs() < 1e-6), "{after}: {is:?} {shown:?}");
+                    assert!(sides == "3" || (is[1] - 190.0).abs() < 1e-6, "{after}: {is:?}");
+                    let facts = preview::facts(&c.preview_dir(), panel.preview.as_ref().unwrap()).unwrap();
+                    assert_eq!(facts.loose, 0, "{after}");
+                }
+                change(&mut panel, "regular", json!(true));
+                assert!(panel.state.spec.regular());
+                cleanup(&c);
+            });
+        }
+    });
+}
+
+#[test]
+fn the_cover_the_cells_and_the_numbers_can_be_set_and_reset() {
+    let c = ctx("settings", "en");
+    let mut panel = opened(&c, None);
+    change(&mut panel, "size", json!(480));
+    for (id, value) in [
+        ("cover_picture", json!("inlay")),
+        ("cap_picture", json!(true)),
+        ("cover_depth", json!(3.2)),
+        ("side_numbers", json!(true)),
+        ("led_kind", json!("star")),
+        ("power", json!("aa")),
+        ("bridge_width", json!(6)),
+    ] {
+        change(&mut panel, id, value);
+    }
+    let s = &panel.state.spec;
+    assert!(s.cap_picture && s.side_numbers && s.cells == Cells::Aa && s.power == Power::Battery);
+    assert_eq!((s.cover_depth, s.bridge_width), (3.2, 6.0));
+    change(&mut panel, "step", json!(1));
+    whole(&panel, "every setting");
+    change(&mut panel, "magnets", json!(true));
+    change(&mut panel, "only_shade", json!(true));
+    bundle_of(&click(&mut panel, "make"));
+    let names = files(&c);
+    for part in ["Cover", "Cover picture", "Cap", "Cap picture"] {
+        assert!(names.iter().any(|n| n.ends_with(&format!(" - {part}.stl"))), "{part} in {names:?}");
+    }
+    change(&mut panel, "power", json!("usb_c"));
+    click(&mut panel, "reset");
+    let mut fresh = Spec { bed: panel.state.spec.bed, ..Spec::default() };
+    start(&mut fresh, Mode::Wall);
+    fresh.placement = panel.state.spec.placement.clone();
+    assert_eq!((&panel.state.spec, panel.state.spec.placement.width), (&fresh, 480.0), "the picture stays");
+    cleanup(&c);
+}
+
+#[test]
+fn an_assistant_mixes_pictures_too() {
+    let c = ctx("tools-mix", "en");
+    let call = |name: &str, args: Value| tools::call(name, &args.to_string(), &c);
+    let args = json!({"name": "Door", "spec": {"sides": 6, "side_numbers": true}, "pictures": [
+        {"svg": HOUSE, "placement": {"width": 700, "surround": true}},
+        {"text": "Ida", "font": "script", "joins": "cuts", "placement": {"y": 200}},
+        {"pattern": {"kind": "stars"}},
+    ]});
+    let (_, bundle, _) = call("generate", args).unwrap();
+    let job = bundle.unwrap().job.unwrap();
+    crate::jobs::run(&job.kind, &job.params.to_string(), &c).unwrap();
+    let text = std::fs::read_to_string(c.out.join("Door.shadowgrove.json")).unwrap();
+    let all = Project::parse(&text).unwrap().all();
+    assert_eq!(all.len(), 3);
+    assert!(all[0].placement.on.surround && all[0].placement.on.width == 700.0);
+    assert_eq!((all[1].placement.joins, all[1].placement.on.y), (Joins::Cuts, 200.0));
+    // The project goes in again as it came out.
+    let (r, _, png) = call("preview", json!({"project": serde_json::from_str::<Value>(&text).unwrap()})).unwrap();
+    assert!(r["name"] == "Door" && png.is_some());
+    let one = json!({"text": "Hi"});
+    for (args, says) in [
+        (json!({"text": ""}), "letters"),
+        (json!({"pictures": [one, {}]}), "give svg"),
+        (json!({"pictures": [one, {"text": "x", "placement": {"wdith": 5}}]}), "wdith"),
+        (json!({"pictures": [one], "spec": {"placement": {"x": 5}}}), "its own placement"),
+        (json!({"pictures": vec![one.clone(); 13]}), "at most 12"),
     ] {
         let e = call("generate", args.clone()).unwrap_err();
         assert!(matches!(&e, tools::ToolError::Invalid(t) if t.contains(says)), "{args}: {e:?}");
@@ -647,10 +1078,12 @@ fn actions(view: &View) -> Vec<Event> {
                 }
             }
             Node::TextInput { id, .. } => ["", "Ölkanne/Ä:*", "  "].into_iter().for_each(|v| set(id, json!(v))),
-            Node::Canvas(c) => out.push(Event::Canvas {
-                id: c.id.clone(),
-                change: CanvasChange::Drag { from: [c.width / 3.0, c.height / 2.0], to: [c.width * 2.0, 0.0] },
-            }),
+            Node::Canvas(c) => {
+                let (w, h) = (c.width, c.height);
+                let drag = CanvasChange::Drag { from: [w / 3.0, h / 2.0], to: [w * 2.0, 0.0] };
+                let click = CanvasChange::Click { x: w * 0.6, y: h * 0.4, shape: None };
+                out.extend([drag, click].map(|change| Event::Canvas { id: c.id.clone(), change }));
+            }
             _ => {}
         }
     }
@@ -723,5 +1156,9 @@ fn draw_the_tiles() {
         std::fs::write(dir.join(format!("{}.png", kind_id(kind))), picture::tile(&p, 160, 120)).unwrap();
     }
     let plus = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 120"><path d="M20 14h120v92h-120zM26 20v80h108v-80z" fill-rule="evenodd"/><path d="M30 96l32-40 22 26 14-16 32 30z"/><circle cx="106" cy="42" r="10"/></svg>"#;
-    std::fs::write(dir.join("own.png"), picture::tile(&picture::read(plus.as_bytes()).unwrap(), 160, 120)).unwrap();
+    std::fs::write(
+        dir.join("own.png"),
+        picture::tile(&picture::read(plus.as_bytes(), false).unwrap().picture, 160, 120),
+    )
+    .unwrap();
 }

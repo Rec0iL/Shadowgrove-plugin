@@ -9,6 +9,7 @@
 mod host;
 mod jobs;
 mod lang;
+mod layers;
 mod panel;
 mod picture;
 mod preview;
@@ -56,9 +57,9 @@ pub(crate) fn open(name: &str, bytes: &[u8]) -> Result<Vec<Effect>, String> {
         panel::State::of(&Project::parse(text)?)
     } else {
         if bytes.len() > picture::MAX_BYTES {
-            return Err(picture::read(bytes).err().unwrap_or_default());
+            return Err(picture::read(bytes, false).err().unwrap_or_default());
         }
-        panel::State::of(&Project::new("", &Default::default(), &Source::data_url(name, bytes)))
+        panel::State::of(&Project::new("", &Default::default(), &Source::data_url(name, bytes, false)))
     };
     let state = serde_json::to_string(&state).map_err(|e| e.to_string())?;
     Ok(vec![Effect::OpenPanel { panel: PANEL.into(), state: Some(state) }])

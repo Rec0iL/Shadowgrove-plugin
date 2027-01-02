@@ -12,7 +12,7 @@ engine as the standalone
 ## Download here
 
 **[⬇ Download shadowgrove.wasm](https://github.com/Rec0iL/Shadowgrove-plugin/releases/latest/download/shadowgrove.wasm)**
-(the newest version, about 4.5 MB)
+(the newest version, about 6.6 MB)
 
 What changed and the checksum are on the [releases page](https://github.com/Rec0iL/Shadowgrove-plugin/releases).
 You need [Meshgrove](https://github.com/DonDavis-vibe/MeshGrove/releases) 0.15 or later (plugin API 0.4).
@@ -30,11 +30,16 @@ Best with 0.17: before it the 3D view goes blank for a moment with every new pre
 
 ## Use
 
-1. **Picture:** one of eight patterns, or your own. Dark becomes shadow; bold outlines work best.
-   Text in an SVG has to be converted to paths first.
-2. **Lamp:** wall, corner or ceiling, shape and size, batteries or USB-C, a 5 mm LED or
-   a 1 W star LED, the push button.
-3. **Position:** drag the picture into place. Orange is how far the lamp reaches.
+1. **Picture:** one of eight patterns, your own picture, or a name or text in one of five fonts or
+   your own (TTF, OTF). Dark becomes shadow; bold outlines work best. Up to 12 of them go on one lamp
+   and become one shadow: each adds shadow or light to those behind it, cuts out of them or covers them.
+   Text inside an SVG has to be converted to paths first. Here you also swap light and dark, black out
+   the rest, and have a star or flower that was drawn a little unevenly made perfectly even.
+2. **Lamp:** wall, corner or ceiling; square, diamond, round or up to 8 sides, width and height one by
+   one; batteries or USB-C, a 5 mm LED or a 1 W star LED, your USB-C socket, a round switch of 4 to
+   22 mm or a rectangular one; the picture on the cover too, in two colours or glued on.
+3. **Position:** drag the picture into place, click another one to work on it. Orange is how far the
+   lamp reaches.
 4. **Print:** make the **test plate first**, it shows which play fits your printer. Then *Make the
    files*: an STL per part, a print list, assembly steps and the project file.
 
@@ -62,6 +67,9 @@ new commit there. To work on the plugin interface at the same time, see the note
 The tiles of step 1 are drawn from the engine's patterns:
 `cargo test draw_the_tiles -- --ignored`.
 
+The fonts in `assets/fonts` are the app's own, turned into TTF by `scripts/fonts.py`.
+
 ## License
 
-MIT or Apache-2.0, as you like.
+MIT or Apache-2.0, as you like. The fonts come under the SIL Open Font License, see the `OFL.txt`
+beside each of them.

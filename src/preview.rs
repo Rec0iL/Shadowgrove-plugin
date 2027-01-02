@@ -9,7 +9,8 @@ use shadowgrove_core::{Group, Part, Spec, TriMesh, base, build_shade};
 
 use crate::host::Ctx;
 use crate::lang::tr;
-use crate::project::{Project, hash};
+use crate::layers;
+use crate::project::{Project, Source, hash};
 use crate::wall::{self, Scene};
 
 /// Previews kept, so coming back to an earlier state needs no new job.
@@ -61,6 +62,9 @@ pub(crate) struct Facts {
     pub reach: Vec<[f64; 2]>,
     /// The picture file has text that was left out.
     pub text: bool,
+    /// A text has letters that its font lacks.
+    #[serde(default)]
+    pub lacks: bool,
     /// The lamp's box in the 3D view.
     pub bounds: [[f64; 3]; 2],
 }
@@ -85,12 +89,13 @@ pub(crate) fn lamp(p: &Project, cell: Option<f64>) -> Result<Lamp, String> {
         if crate::host::cancelled() { Err(tr("Abgebrochen", "Cancelled").to_owned()) } else { Ok(()) }
     };
     step(0.05, tr("Bild", "picture"))?;
-    let picture = p.source.load()?;
-    let spec = Spec { cell: cell.unwrap_or(p.spec.cell), ..p.spec.clone() };
+    let (spec, read) = p.whole(layers::FINE)?;
+    let picture = &read.picture;
+    let spec = Spec { cell: cell.unwrap_or(p.spec.cell), ..spec };
     step(0.15, tr("Sockel", "base"))?;
-    let mut parts = base::build(&spec, &picture);
+    let mut parts = base::build(&spec, picture);
     step(0.35, tr("Schirm", "shade"))?;
-    let (shade, r) = build_shade(&spec, &picture);
+    let (shade, r) = build_shade(&spec, picture);
     parts.extend(shade);
     let (lo, hi) = parts.iter().map(|p| p.mesh.bbox()).fold(([f64::MAX; 3], [f64::MIN; 3]), |(lo, hi), (a, b)| {
         (std::array::from_fn(|k| lo[k].min(a[k])), std::array::from_fn(|k| hi[k].max(b[k])))
@@ -103,7 +108,9 @@ pub(crate) fn lamp(p: &Project, cell: Option<f64>) -> Result<Lamp, String> {
             .filter(|p| p.group != Group::Loose)
             .map(|p| {
                 let row = Row::of(p, spec.bed);
-                Row { shade: row.shade || spec.pictured_cover() && p.file.starts_with("cover"), ..row }
+                let pictured = spec.pictured_cover() && p.file.starts_with("cover")
+                    || spec.pictured_cap() && p.file.starts_with("cap");
+                Row { shade: row.shade || pictured, ..row }
             })
             .collect(),
         bridges: r.bridges.len(),
@@ -114,14 +121,21 @@ pub(crate) fn lamp(p: &Project, cell: Option<f64>) -> Result<Lamp, String> {
         out_of_reach: r.out_of_reach,
         dead_zone: r.dead_zone,
         reach: r.reach,
-        text: p.source.bytes()?.is_some_and(|b| crate::picture::has_text(&b)),
+        text: p.all().iter().any(|l| {
+            matches!(l.source, Source::Image { .. })
+                && l.source.bytes().ok().flatten().is_some_and(|b| crate::picture::has_text(&b))
+        }),
+        lacks: read.lacks,
     };
     Ok(Lamp { spec, parts, facts })
 }
 
 /// A hash over what the preview depends on.
 pub(crate) fn key(p: &Project) -> String {
-    let geometry = serde_json::to_string(&(&p.spec, &p.source)).unwrap_or_default();
+    // Which of the pictures is being worked on makes no difference.
+    let all = p.all();
+    let spec = Spec { placement: all[0].placement.on.clone(), ..p.spec.clone() };
+    let geometry = serde_json::to_string(&(spec, all)).unwrap_or_default();
     format!("{:016x}", hash(&(geometry, env!("CARGO_PKG_VERSION"))))
 }
 

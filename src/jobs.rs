@@ -110,7 +110,7 @@ pub(crate) fn grams(rows: &[Row]) -> f64 {
 
 pub(crate) fn generate(m: &Make, ctx: &Ctx) -> Result<Value, String> {
     // What a job or tool is handed is checked like what the panel makes.
-    let p = Project::new(&m.project.name, &m.project.spec, &m.project.source);
+    let p = Project::new(&m.project.name, &m.project.spec, &m.project.source).with(&m.project.pile);
     let l = preview::lamp(&p, None)?;
     let parts: Vec<&Part> =
         l.real().zip(&l.facts.parts).filter(|(_, r)| r.shade || !m.only_shade).map(|(p, _)| p).collect();
@@ -138,6 +138,7 @@ pub(crate) fn report(f: &preview::Facts) -> Value {
         "share_of_picture_out_of_reach": (f.out_of_reach * 100.0).round() / 100.0,
         "too_large_for_bed": f.parts.iter().filter(|r| !r.fits).map(|r| &r.name).collect::<Vec<_>>(),
         "svg_text_left_out": f.text,
+        "letters_missing_in_the_font": f.lacks,
     })
 }
 
@@ -182,6 +183,7 @@ pub(crate) fn part_name(name: &str) -> String {
         "Stem" => tr("Schaft", "Stem"),
         "Light cage" => tr("Lichtkäfig", "Light cage"),
         "Cap" => tr("Kappe", "Cap"),
+        "Cap picture" => tr("Kappenbild", "Cap picture"),
         "Magnet frame" => tr("Magnetrahmen", "Magnet frame"),
         "Shade" => tr("Schirm", "Shade"),
         "Picture disc" => tr("Bildscheibe", "Picture disc"),

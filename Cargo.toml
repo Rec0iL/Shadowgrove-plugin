@@ -1,7 +1,7 @@
 [package]
 name = "shadowgrove-plugin"
 description = "Shadowgrove as a Meshgrove plugin: lamps whose shade throws a picture as a shadow"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # The engine, shared with the standalone app.
-shadowgrove-core = { git = "https://github.com/Rec0iL/Shadowgrove", rev = "6ed8d8fb59cb261d2c2a74401a27865b055ff93b" }
+shadowgrove-core = { git = "https://github.com/Rec0iL/Shadowgrove", rev = "3ec2f3775acea0207fcc3a438a18971de098afc5" }
 # The plugin interface of Meshgrove (API 0.4), MIT OR Apache-2.0. For work on both at once put
 #   [patch."<the git address below>"]
 #   meshgrove-plugin-api = { path = "/path/to/MeshGrove/crates/meshgrove-plugin-api" }
@@ -19,8 +19,8 @@ shadowgrove-core = { git = "https://github.com/Rec0iL/Shadowgrove", rev = "6ed8d
 meshgrove-plugin-api = { git = "https://github.com/DonDavis-vibe/MeshGrove", tag = "v0.17.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Pictures: SVG, and what cameras and browsers save. No fonts: a plugin sees none.
-resvg = { version = "0.51", default-features = false, features = ["raster-images", "svgz"] }
+# Pictures: SVG, and what cameras and browsers save. Texts are drawn with fonts of our own: a plugin sees none.
+resvg = { version = "0.51", default-features = false, features = ["raster-images", "svgz", "text"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 base64 = "0.23"
 

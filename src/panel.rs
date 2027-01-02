@@ -2,6 +2,8 @@
 //! picture lies, printing), as `docs/plugin-design.md` of Meshgrove asks for.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use meshgrove_plugin_api::MeshData;
 use meshgrove_plugin_api::ui::{
@@ -11,16 +13,21 @@ use meshgrove_plugin_api::ui::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadowgrove_core::patterns::Pattern;
-use shadowgrove_core::shade::{DISC_PLAY, RIM};
-use shadowgrove_core::spec::{CoverPicture, Layout, LedKind, Mode, Power};
+use shadowgrove_core::shade::RIM;
+use shadowgrove_core::spec::{
+    COVER, Cells, CoverPicture, Layout, LedKind, Mode, Placement, Power, SwitchKind, UsbMount,
+};
 use shadowgrove_core::{Picture, Spec, base};
 
 use crate::host::Ctx;
 use crate::jobs::{Make, Test, grams, part_name};
 use crate::lang::{self, num, size3, tf, tr};
+use crate::layers::{self, Ground, Joins, Layer, Pile, Spot};
 use crate::picture;
 use crate::preview::{self, Facts};
-use crate::project::{KINDS, Project, Source, file_name, kind_id, kind_name, lay, start};
+use crate::project::{
+    Font, KINDS, MOST_LETTERS, OwnFont, Project, Source, file_name, from_before, kind_id, kind_name, lay, start,
+};
 use crate::wall;
 
 const STEP_PRINT: usize = 3;
@@ -29,6 +36,8 @@ const TILE: f32 = 108.0;
 const PART: f32 = 80.0;
 const WALL: &str = "#e9cf9f";
 const SHADOW: &str = "#2b2634";
+/// The frame of the picture being worked on.
+const CHOSEN: &str = "#2f7fd0";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +64,9 @@ pub(crate) struct State {
     pub name: String,
     pub spec: Spec,
     pub source: Source,
+    pub pile: Pile,
+    /// Width and height are set one by one.
+    pub free: bool,
     pub printer: Option<String>,
     pub step: usize,
     /// The furthest step the user has been to.
@@ -70,7 +82,65 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn of(p: &Project) -> State {
-        State { name: p.name.clone(), spec: p.spec.clone(), source: p.source.clone(), ..State::default() }
+        let p = p.clone();
+        State { name: p.name, spec: p.spec, source: p.source, pile: p.pile, ..State::default() }
+    }
+
+    /// Every picture, the lowest first.
+    pub(crate) fn all(&self) -> Vec<Layer> {
+        self.pile.all(&self.spec.placement, &self.source)
+    }
+
+    /// Lays the pictures out anew; `at` is the one to work on.
+    fn lay(&mut self, all: Vec<Layer>, at: usize) {
+        let (here, pile) = Pile::split(all, at);
+        (self.source, self.spec.placement, self.pile) = (here.source, here.placement.on, pile);
+    }
+
+    /// The lowest picture says what happens around all of them.
+    fn surround(&self) -> bool {
+        self.all()[0].placement.on.surround
+    }
+
+    /// One more picture on top of the others, to work on; `tall`: its height for its width.
+    fn add(&mut self, source: Source, tall: f64) {
+        let mut all = self.all();
+        if all.len() < layers::MOST {
+            let on = layers::free_spot(&self.spec, &all, tall);
+            all.push(Layer { source, placement: Spot { on, joins: Joins::Adds } });
+            self.lay(all, self.pile.others.len() + 1);
+        }
+    }
+
+    /// Takes one out, or puts it elsewhere in the pile. Whatever lies lowest then takes over what
+    /// happens around the pictures.
+    fn reorder(&mut self, change: impl FnOnce(&mut Vec<Layer>) -> usize) {
+        let mut all = self.all();
+        let around = std::mem::take(&mut all[0].placement.on.surround);
+        let at = change(&mut all);
+        all[0].placement.on.surround = around;
+        self.lay(all, at);
+    }
+
+    /// Another picture in place of the one being worked on.
+    fn replace(&mut self, source: Source) {
+        let p = &mut self.spec.placement;
+        (p.invert, p.threshold, p.smooth) = (false, 0.5, 0.0);
+        self.source = source;
+    }
+
+    /// The text as `change` leaves it. Its letters keep their size.
+    fn rewrite(&mut self, change: impl FnOnce(&mut String, &mut Font, &mut Option<OwnFont>)) -> Result<(), String> {
+        let mut next = self.source.clone();
+        let Source::Text { text, font, own } = &mut next else { return Ok(()) };
+        change(text, font, own);
+        let size = |r: &picture::Read| r.picture.w as f64 / r.em;
+        let now = size(&*next.load()?);
+        if let Ok(was) = self.source.load() {
+            self.spec.placement.width *= now / size(&was);
+        }
+        self.source = next;
+        Ok(())
     }
 }
 
@@ -80,8 +150,8 @@ pub(crate) enum Busy {
     Test,
 }
 
-/// What a picture replaced, to go back to when it cannot be used.
-type Before = (Source, Layout, bool);
+/// A new picture and what it replaced, to go back to when it cannot be used.
+type Before = (Source, Layer);
 
 pub(crate) struct Panel {
     pub ctx: Ctx,
@@ -99,21 +169,35 @@ pub(crate) struct Panel {
     /// Where the drag going on began, and the placement then.
     drag: Option<([f32; 2], [f64; 3])>,
     before: Option<Before>,
+    /// The picture worked on before more were added, until those are read.
+    added: Option<Layer>,
     make_after_pick: bool,
-    /// The picture as the canvas needs it, with what it was made from.
-    drawn: RefCell<Option<(String, Picture)>>,
+    /// The picture as the canvas needs it and where it lies, with what it was made from.
+    drawn: RefCell<Option<(String, Picture, Placement)>>,
+    /// Small pictures of the pictures.
+    tiles: RefCell<HashMap<String, String>>,
 }
 
 impl Panel {
     pub(crate) fn new(state: Option<&str>, ctx: Ctx) -> Panel {
         lang::set(&ctx.info);
-        let mut state: State = state.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let read = |s: &str| {
+            let mut v: Value = serde_json::from_str(s).ok()?;
+            if v["spec"].is_object() {
+                from_before(&mut v["spec"]);
+            }
+            serde_json::from_value::<State>(v).ok()
+        };
+        let mut state = state.and_then(read).unwrap_or_default();
+        state.pile = Project::new("", &state.spec, &state.source).with(&state.pile).pile;
         let mut failed = None;
-        match state.source.clone().settled(&ctx) {
-            Ok(s) => state.source = s,
-            Err(e) => {
-                state.source = Source::default();
-                failed = Some((String::new(), e));
+        for source in std::iter::once(&mut state.source).chain(state.pile.others.iter_mut().map(|l| &mut l.source)) {
+            match source.clone().settled(&ctx) {
+                Ok(s) => *source = s,
+                Err(e) => {
+                    *source = Source::default();
+                    failed = Some((String::new(), e));
+                }
             }
         }
         (state.step, state.reached) = (state.step.min(STEP_PRINT), state.reached.min(STEP_PRINT));
@@ -130,8 +214,10 @@ impl Panel {
             revision: 1,
             drag: None,
             before: None,
+            added: None,
             make_after_pick: false,
             drawn: RefCell::new(None),
+            tiles: RefCell::default(),
         };
         let key = preview::key(&panel.project());
         panel.preview = preview::ready(&panel.ctx.preview_dir(), &key).then_some(key);
@@ -145,7 +231,7 @@ impl Panel {
     pub(crate) fn project(&self) -> Project {
         let s = &self.state;
         let bed = self.ctx.printer(s.printer.as_deref()).1;
-        Project::new(&s.name, &Spec { bed, ..s.spec.clone() }, &s.source)
+        Project::new(&s.name, &Spec { bed, ..s.spec.clone() }, &s.source).with(&s.pile)
     }
 
     fn facts(&self) -> Option<Facts> {
@@ -201,12 +287,18 @@ impl Panel {
                 self.dragged(from, to);
                 self.refresh()
             }
-            Event::FilePicked { name, path, .. } => {
-                let s = &mut self.state;
-                self.before = Some((s.source.clone(), s.spec.placement.layout, s.spec.placement.invert));
-                s.source = Source::Image { name, url: String::new(), path };
-                s.spec.placement.invert = false;
-                lay(&mut s.spec, &s.source);
+            Event::FilePicked { id, name, path } => self.picked(&id, name, path),
+            Event::Canvas { change: CanvasChange::Click { x, y, .. }, .. } => {
+                let (rx, ry) = self.extent();
+                let at = [f64::from(x) - rx, ry - f64::from(y)];
+                let inner = Ground::of(&self.project().spec).inner;
+                let all = self.state.all();
+                let under =
+                    |l: &Layer| layers::holds(&l.placement.on, l.source.shown().map_or(1.0, |r| r.tall()), inner, at);
+                self.drag = None;
+                if let Some(i) = all.iter().rposition(under) {
+                    self.state.lay(all, i);
+                }
                 self.refresh()
             }
             Event::FolderPicked { target, label, .. } => {
@@ -248,6 +340,58 @@ impl Panel {
         }
     }
 
+    fn picked(&mut self, id: &str, name: String, path: String) -> Vec<Effect> {
+        let say = |text: String| vec![Effect::Toast { text, level: Level::Error }];
+        let s = &mut self.state;
+        if id == "font" {
+            let name = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem).to_owned();
+            let own = Some(OwnFont { name, url: String::new(), path });
+            return s.rewrite(|_, _, o| *o = own).map_or_else(say, |()| self.refresh());
+        }
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let source = Source::Image { name, url: String::new(), path, as_drawn: false };
+        if id == "add" {
+            if s.pile.others.len() + 1 >= layers::MOST {
+                return say(full().into());
+            }
+            let was = s.all().swap_remove(s.pile.below);
+            s.add(source, picture::tallness(&bytes).unwrap_or(1.0));
+            self.added.get_or_insert(was);
+            return self.refresh();
+        }
+        // Two picked in a row: what was there before the first one counts.
+        let was = s.all().swap_remove(s.pile.below);
+        let old = self.before.take().filter(|b| b.0 == was.source).map_or(was, |b| b.1);
+        self.before = Some((source.clone(), old));
+        s.replace(source);
+        lay(&mut s.spec, &s.source);
+        self.refresh()
+    }
+
+    /// A new picture could not be used: the one it replaced comes back, an added one goes.
+    fn undo_picture(&mut self) {
+        let unread = |s: &Source| matches!(s, Source::Image { .. }) && s.quick().is_none();
+        let s = &mut self.state;
+        let mut all = s.all();
+        let Some(bad) = all.iter().position(|l| unread(&l.source)) else { return };
+        match self.before.take_if(|b| b.0 == all[bad].source) {
+            Some((_, old)) => {
+                all[bad] = old;
+                s.lay(all, s.pile.below);
+            }
+            None if all.len() > 1 => {
+                let below = s.pile.below;
+                let was = self.added.clone();
+                s.reorder(|all| {
+                    all.remove(bad);
+                    let chosen = was.and_then(|w| all.iter().position(|l| *l == w));
+                    chosen.unwrap_or(below - usize::from(bad < below)).min(all.len() - 1)
+                });
+            }
+            None => {}
+        }
+    }
+
     fn click(&mut self, id: &str) -> Vec<Effect> {
         let ready = self.ready();
         let s = &mut self.state;
@@ -255,14 +399,54 @@ impl Panel {
             "step_back" => s.step = s.step.saturating_sub(1),
             "step_next" => s.step = (s.step + 1).min(STEP_PRINT),
             "more" => s.more = !s.more,
-            "own" => {
+            "own" | "add" => {
                 return vec![Effect::OpenFileDialog {
-                    id: "picture".into(),
+                    id: if id == "own" { "picture" } else { "add" }.into(),
                     title: Some(tr("Bild für den Schatten", "Picture for the shadow").into()),
                     extensions: picture::EXTENSIONS.map(String::from).to_vec(),
+                    multiple: id == "add",
+                    into: PickInto::Data,
+                }];
+            }
+            "font_file" => {
+                return vec![Effect::OpenFileDialog {
+                    id: "font".into(),
+                    title: Some(tr("Schrift für den Text", "Font for the text").into()),
+                    extensions: ["ttf", "otf"].map(String::from).to_vec(),
                     multiple: false,
                     into: PickInto::Data,
                 }];
+            }
+            "write" | "add_text" => {
+                let source = Source::text(tr("Hallo", "Hello"), Font::Plain);
+                if id == "add_text" {
+                    s.add(source.clone(), source.quick().map_or(1.0, |r| r.tall()));
+                } else {
+                    s.replace(source);
+                    lay(&mut s.spec, &s.source);
+                }
+            }
+            "up" | "down" => {
+                let (at, last) = (s.pile.below, s.pile.others.len());
+                let to = if id == "up" { (at + 1).min(last) } else { at.saturating_sub(1) };
+                s.reorder(|all| {
+                    all.swap(at, to);
+                    to
+                });
+            }
+            "remove" if !s.pile.others.is_empty() => {
+                let at = s.pile.below;
+                s.reorder(|all| {
+                    all.remove(at);
+                    at.min(all.len() - 1)
+                });
+            }
+            "reset" => {
+                let (mode, placement, bed) = (s.spec.mode, s.spec.placement.clone(), s.spec.bed);
+                let mut spec = Spec::default();
+                start(&mut spec, mode);
+                (s.spec, s.free) = (Spec { placement, bed, ..spec }, false);
+                s.only_shade = false;
             }
             "another" => {
                 if let Source::Pattern(p) = &mut s.source {
@@ -287,12 +471,16 @@ impl Panel {
                 {
                     let was = s.source.ring();
                     let detail = if let Source::Pattern(p) = &s.source { p.detail } else { 0.4 };
-                    let own = matches!(s.source, Source::Image { .. });
-                    s.source = Source::Pattern(Pattern { kind, seed: 1, detail });
+                    let own = !matches!(s.source, Source::Pattern(_));
+                    s.replace(Source::Pattern(Pattern { kind, seed: 1, detail }));
                     if own || was != s.source.ring() {
                         lay(&mut s.spec, &s.source);
                     }
-                    s.spec.placement.invert = false;
+                } else if let Some(at) = id.strip_prefix("layer:").and_then(|i| i.parse().ok()) {
+                    let all = s.all();
+                    if at < all.len() {
+                        s.lay(all, at);
+                    }
                 } else if let Some(part) = id.strip_prefix("part:") {
                     let pick = part.parse().ok();
                     self.selected = if pick == self.selected { None } else { pick };
@@ -339,10 +527,56 @@ impl Panel {
                     _ => Mode::Wall,
                 };
                 if mode != s.spec.mode {
+                    let inner = |s: &Spec| Ground::of(&s.clone().sanitized().0).inner;
+                    let (was, before) = (s.spec.placement.clone(), inner(&s.spec));
                     start(&mut s.spec, mode);
+                    if !s.pile.others.is_empty() {
+                        // Several pictures grow or shrink together, so that they stay as they are to each other.
+                        let k = inner(&s.spec) / before;
+                        s.spec.placement = was;
+                        for p in std::iter::once(&mut s.spec.placement)
+                            .chain(s.pile.others.iter_mut().map(|l| &mut l.placement.on))
+                        {
+                            for v in [&mut p.x, &mut p.y, &mut p.width, &mut p.ring_height] {
+                                *v = (*v * k).round();
+                            }
+                        }
+                    }
                 }
             }
-            "sides" => s.spec.sides = text.parse().unwrap_or(4),
+            "sides" => {
+                s.spec.pointed = text == "diamond";
+                s.spec.sides = text.parse().unwrap_or(4);
+            }
+            "regular" => {
+                s.free = !on;
+                if on {
+                    s.spec.tall = 1.0;
+                }
+            }
+            "side_numbers" => s.spec.side_numbers = on,
+            "cap_picture" => s.spec.cap_picture = on,
+            "words" => {
+                let text: String = text
+                    .chars()
+                    .scan(0, |n, c| {
+                        *n += c.len_utf16();
+                        (*n <= MOST_LETTERS).then_some(c)
+                    })
+                    .collect();
+                // An empty field is no picture: the last text stays.
+                if !text.trim().is_empty()
+                    && let Err(e) = s.rewrite(|t, _, _| *t = text)
+                {
+                    self.failed = Some((String::new(), e));
+                }
+            }
+            "font" => {
+                if let Some(&(font, _)) = Font::ALL.iter().find(|f| f.1 == text) {
+                    let _ = s.rewrite(|_, f, own| (*f, *own) = (font, None));
+                }
+            }
+            "joins" => s.pile.joins = Joins::ALL.iter().find(|j| j.1 == text).map_or(Joins::Adds, |j| j.0),
             "one_piece" => s.spec.one_piece = on,
             "blackout" => s.spec.blackout = on,
             "frame_tabs" => s.spec.frame_tabs = on,
@@ -354,7 +588,14 @@ impl Panel {
                     _ => CoverPicture::None,
                 }
             }
-            "power" => s.spec.power = if text == "usb_c" { Power::UsbC } else { Power::Battery },
+            "power" => {
+                s.spec.power = if text == "usb_c" { Power::UsbC } else { Power::Battery };
+                match text {
+                    "aaa" => s.spec.cells = Cells::Aaa,
+                    "aa" => s.spec.cells = Cells::Aa,
+                    _ => {}
+                }
+            }
             "led_kind" => {
                 let star = text == "star";
                 (s.spec.led_kind, s.spec.led_spot) = if star { (LedKind::Star, 1.0) } else { (LedKind::Hat, 1.6) };
@@ -362,9 +603,19 @@ impl Panel {
                     (s.spec.tube_outer, s.spec.tube_inner) = (30.0, 26.0);
                 }
             }
+            "usb" => {
+                let Some(&(.., mount, [w, l, t])) = SOCKETS.iter().find(|p| p.0 == text) else { return };
+                (s.spec.usb_mount, s.spec.usb_width) = (mount, w);
+                match mount {
+                    UsbMount::Board => s.spec.usb_length = l,
+                    UsbMount::Plate => (s.spec.usb_height, s.spec.usb_thickness) = (l, t),
+                }
+            }
+            "switch_kind" => s.spec.switch_kind = if text == "slot" { SwitchKind::Slot } else { SwitchKind::Button },
             "switch" => {
                 // Heads usual for each hole.
                 let (hole, head) = match text {
+                    "6" => (6.0, 10.0),
                     "16" => (16.0, 18.0),
                     "19" => (19.0, 22.0),
                     "22" => (22.0, 25.0),
@@ -377,8 +628,17 @@ impl Panel {
                 s.only_shade &= on;
             }
             "layout" => s.spec.placement.layout = if text == "ring" { Layout::Ring } else { Layout::Flat },
+            "even" => {
+                if let Source::Image { as_drawn, .. } = &mut s.source {
+                    *as_drawn = !on;
+                }
+            }
             "invert" => s.spec.placement.invert = on,
-            "surround" => s.spec.placement.surround = on,
+            "surround" => {
+                let mut all = s.all();
+                all[0].placement.on.surround = on;
+                s.lay(all, s.pile.below);
+            }
             "bridges" => s.spec.bridges = on,
             "braces" => s.spec.braces = on,
             "printer" => s.printer = Some(text.into()),
@@ -424,17 +684,16 @@ impl Panel {
             let mut out = Vec::new();
             match error {
                 None => {
-                    self.before = None;
+                    // A picture chosen meanwhile has not been read yet.
+                    self.before.take_if(|b| b.0.quick().is_some());
+                    self.added.take_if(|_| self.state.all().iter().all(|l| l.source.quick().is_some()));
                     self.shown(key.into());
                 }
                 Some(e) => {
                     out.push(Effect::Toast { text: e.clone(), level: Level::Error });
                     self.failed = Some((key.into(), e));
-                    // A picture that cannot be used: back to the one before.
-                    if let Some((source, layout, invert)) = self.before.take() {
-                        let p = &mut self.state.spec.placement;
-                        (p.layout, p.invert) = (layout, invert);
-                        self.state.source = source;
+                    if self.stuck() {
+                        self.undo_picture();
                     }
                 }
             }
@@ -454,7 +713,7 @@ impl Panel {
 
     /// Whether the files can be made: not while a new picture is still being read.
     fn ready(&self) -> bool {
-        self.busy.is_none() && self.before.is_none() && !self.stuck()
+        self.busy.is_none() && self.state.all().iter().all(|l| l.source.shown().is_some()) && !self.stuck()
     }
 
     /// What is set cannot be worked out.
@@ -593,7 +852,7 @@ impl Panel {
         let bounds = f.bounds.map(|c| c.map(|v| v as f32));
         let size = |k: usize| f.bounds[1][k] - f.bounds[0][k];
         // Only where the width across is twice the shade's own measure.
-        let plain = s.sides.is_multiple_of(4) && s.hidden == 0.0 && !s.cornered();
+        let plain = s.sides.is_multiple_of(4) && s.regular() && !s.pointed && s.hidden == 0.0 && !s.cornered();
         let width = MeshDimension {
             id: "outer".into(),
             bounds,
@@ -741,6 +1000,16 @@ impl Panel {
                 ),
             );
         }
+        if f.lacks {
+            say(
+                Level::Warn,
+                tr(
+                    "Der Schrift fehlen Buchstaben aus deinem Text. Nimm eine andere oder deine eigene (Schritt 1).",
+                    "The font lacks some letters of your text. Use another one or your own (step 1).",
+                )
+                .into(),
+            );
+        }
         if f.behind_base > 0.45 && !self.state.spec.pictured_cover() {
             say(
                 Level::Warn,
@@ -810,35 +1079,114 @@ impl Panel {
         text
     }
 
+    /// A small picture of a picture.
+    fn tile(&self, source: &Source) -> String {
+        if let Source::Pattern(p) = source {
+            return base64(tile_of(kind_id(p.kind)));
+        }
+        let draw = |r: Rc<picture::Read>| base64(&picture::tile(&r.picture, 160, 120));
+        let Some(read) = source.quick() else {
+            return source.shown().map_or_else(|| base64(tile_of("own")), draw);
+        };
+        let mut tiles = self.tiles.borrow_mut();
+        if tiles.len() > 50 {
+            tiles.clear();
+        }
+        tiles.entry(json!(source).to_string()).or_insert_with(|| draw(read)).clone()
+    }
+
+    /// All pictures of the lamp, when there are several, and what can be done with the chosen one.
+    fn pile(&self) -> Vec<Node> {
+        let s = &self.state;
+        let (at, last) = (s.pile.below, s.pile.others.len());
+        let button = |id: &str, label: &str, enabled: bool| Node::Button {
+            id: id.into(),
+            label: label.into(),
+            primary: false,
+            enabled,
+        };
+        let more = last + 1 < layers::MOST;
+        let mut buttons = vec![
+            button("add", tr("+ Bild dazu …", "+ Add a picture …"), more),
+            button("add_text", tr("+ Text dazu", "+ Add text"), more),
+        ];
+        let mut out = Vec::new();
+        if last > 0 {
+            out.push(strong(tr("Bilder auf der Lampe", "Pictures on the lamp")));
+            let tile = |(i, l): (usize, &Layer)| Node::Image {
+                data: self.tile(&l.source),
+                mime: "image/png".into(),
+                width: Some(PART),
+                alt: Some(l.source.label()),
+                id: Some(format!("layer:{i}")),
+                selected: i == at,
+                caption: Some(l.source.label()),
+            };
+            out.push(Node::row(s.all().iter().enumerate().map(tile).collect()));
+            buttons.extend([
+                button("down", tr("← Nach hinten", "← Further back"), at > 0),
+                button("up", tr("Nach vorn →", "Further front →"), at < last),
+                button("remove", tr("Entfernen", "Remove"), true),
+            ]);
+        }
+        out.push(Node::row(buttons));
+        if last > 0 {
+            out.push(small(tr(
+                "Klick eins an, um es zu bearbeiten. Links liegt das hinterste. Zusammen werden sie ein Schatten.",
+                "Click one to work on it. The one on the left lies furthest back. Together they become one shadow.",
+            )));
+        } else {
+            out.push(small(tr(
+                "Mehrere Bilder und Texte werden zusammen ein Schatten.",
+                "Several pictures and texts become one shadow together.",
+            )));
+        }
+        out.push(Node::Separator);
+        out
+    }
+
     fn picture_step(&self) -> Vec<Node> {
         let s = &self.state;
-        let mut tiles: Vec<Node> = KINDS
-            .iter()
-            .map(|&k| Node::Image {
-                data: base64(tile_of(kind_id(k))),
-                mime: "image/png".into(),
-                width: Some(TILE),
-                alt: Some(kind_name(k).into()),
-                id: Some(format!("kind:{}", kind_id(k))),
-                selected: matches!(&s.source, Source::Pattern(p) if p.kind == k),
-                caption: Some(kind_name(k).into()),
-            })
-            .collect();
+        let tile = |data: String, id: String, alt: &str, caption: &str, selected: bool| Node::Image {
+            data,
+            mime: "image/png".into(),
+            width: Some(TILE),
+            alt: Some(alt.into()),
+            id: Some(id),
+            selected,
+            caption: Some(caption.into()),
+        };
         let own = matches!(s.source, Source::Image { .. });
-        let mine = if own { s.source.quick().map(|p| picture::tile(&p, 160, 120)) } else { None };
-        tiles.insert(
-            0,
-            Node::Image {
-                data: base64(mine.as_deref().unwrap_or(tile_of("own"))),
-                mime: "image/png".into(),
-                width: Some(TILE),
-                alt: Some(tr("Eigenes Bild wählen", "Choose a picture of your own").into()),
-                id: Some("own".into()),
-                selected: own,
-                caption: Some(tr("Eigenes Bild …", "Your picture …").into()),
-            },
-        );
-        let mut out = vec![strong(tr("Was der Schatten zeigt", "What the shadow shows"))];
+        let text = matches!(s.source, Source::Text { .. });
+        let mine = if own { self.tile(&s.source) } else { base64(tile_of("own")) };
+        let words = if text { self.tile(&s.source) } else { self.tile(&Source::text("Abc", Font::Script)) };
+        let mut tiles = vec![
+            tile(
+                mine,
+                "own".into(),
+                tr("Eigenes Bild wählen", "Choose a picture of your own"),
+                tr("Eigenes Bild …", "Your picture …"),
+                own,
+            ),
+            tile(
+                words,
+                "write".into(),
+                tr("Namen oder Text schreiben", "Write a name or a text"),
+                tr("Dein Text", "Your text"),
+                text,
+            ),
+        ];
+        tiles.extend(KINDS.iter().map(|&k| {
+            let selected = matches!(&s.source, Source::Pattern(p) if p.kind == k);
+            tile(base64(tile_of(kind_id(k))), format!("kind:{}", kind_id(k)), kind_name(k), kind_name(k), selected)
+        }));
+        let shown = s.source.shown();
+        let mut out = self.pile();
+        out.push(strong(if s.pile.others.is_empty() {
+            tr("Was der Schatten zeigt", "What the shadow shows")
+        } else {
+            tr("Das gewählte Bild", "The chosen picture")
+        }));
         out.push(Node::row(tiles));
         let mut rows = Vec::new();
         match &s.source {
@@ -869,13 +1217,125 @@ impl Panel {
                 ));
                 rows.push(row(tr("Zufall", "Chance"), Node::button("another", tr("↻ Ein anderes", "↻ Another one"))));
             }
+            Source::Text { text, font, own } => {
+                rows.push(row(
+                    tr("Dein Text", "Your text"),
+                    Node::TextInput {
+                        id: "words".into(),
+                        value: text.clone(),
+                        hint: None,
+                        multiline: true,
+                        enabled: true,
+                        live: false,
+                    },
+                ));
+                let names = [
+                    tr("Schlicht", "Simple"),
+                    tr("Rund", "Round"),
+                    tr("Handschrift", "Handwritten"),
+                    tr("Elegant", "Elegant"),
+                    tr("Schablone", "Stencil"),
+                ];
+                let mut options = choices(Font::ALL.iter().zip(names).map(|(f, name)| (f.1, name)));
+                let mut selected = font.id();
+                if let Some(own) = own {
+                    options.push(Choice { value: "own".into(), label: own.name.clone() });
+                    selected = "own";
+                }
+                rows.push(row(
+                    tr("Schrift", "Font"),
+                    Node::row(vec![
+                        Node::Select { id: "font".into(), options, selected: selected.into(), enabled: true },
+                        Node::button("font_file", tr("Eigene …", "Your own …")),
+                    ]),
+                ));
+                rows.push(row(
+                    "",
+                    small(tr(
+                        "Eine eigene Schrift kommt als TTF- oder OTF-Datei. Sie wird mit dem Projekt gespeichert.",
+                        "A font of your own comes as a TTF or OTF file. It is saved with the project.",
+                    )),
+                ));
+            }
+        }
+        if shown.is_some_and(|r| r.uneven) {
+            let as_drawn = matches!(s.source, Source::Image { as_drawn: true, .. });
+            rows.push(row(
+                tr("Form", "Shape"),
+                check("even", tr("Ganz gleichmäßig machen", "Make it perfectly even"), !as_drawn),
+            ));
+            rows.push(row(
+                "",
+                small(tr(
+                    "Das Bild wiederholt sich um seine Mitte. Kleine Fehler der Zeichnung werden ausgeglichen, damit auch die Stege gleichmäßig werden.",
+                    "This picture repeats round its middle. Small flaws in the drawing are evened out, so the bridges come out even too.",
+                )),
+            ));
+        }
+        if s.pile.below > 0 {
+            let names = [
+                tr("Schatten dazu", "Add shadow"),
+                tr("Licht dazu", "Add light"),
+                tr("Ausstanzen", "Cut out"),
+                tr("Nur eins", "Either one"),
+                tr("Verdecken", "Cover it"),
+            ];
+            let ways: Vec<_> = Joins::ALL.iter().zip(names).map(|(j, name)| (j.1, name)).collect();
+            rows.push(row(tr("Mit dem dahinter", "With what is behind"), radio("joins", &ways, s.pile.joins.id())));
+            rows.push(row(
+                "",
+                small(match s.pile.joins {
+                    Joins::Adds => tr("Dunkel, wo eins von beiden dunkel ist.", "Dark where either of them is dark."),
+                    Joins::Lights => tr(
+                        "Hell, wo eins von beiden hell ist: für helle Bilder auf dunkler Wand.",
+                        "Light where either of them is light: for light pictures on a dark wall.",
+                    ),
+                    Joins::Cuts => tr(
+                        "Seine dunklen Teile werden hell im Schatten dahinter.",
+                        "Its dark parts become light in the shadow behind it.",
+                    ),
+                    Joins::Either => tr(
+                        "Dunkel, wo nur eins von beiden dunkel ist. Wo es beide sind, kommt Licht durch.",
+                        "Dark where only one of them is dark. Where both are, light comes through.",
+                    ),
+                    Joins::Covers => {
+                        tr("In seinem Rahmen zählt nur dieses Bild.", "Inside its frame only this picture counts.")
+                    }
+                }),
+            ));
+        }
+        let (spec, p) = (&s.spec, &s.spec.placement);
+        let surround = s.surround();
+        rows.push(row(
+            tr("Licht", "Light"),
+            check("invert", tr("Hell und dunkel tauschen", "Swap light and dark"), p.invert),
+        ));
+        rows.push(row(
+            "",
+            check("surround", tr("Alles um das Bild herum abdunkeln", "Darken all round the picture"), surround),
+        ));
+        // Dark all round the picture includes it.
+        if spec.mode != Mode::Ceiling && !surround {
+            rows.push(row(
+                "",
+                check("blackout", tr("Licht nur durch das Bild", "Light only through the picture"), spec.blackout),
+            ));
+            if spec.blackout {
+                rows.push(row(
+                    "",
+                    small(tr(
+                        "Der Schirm geht über die LED hinaus. Dünne Pfosten in den Ecken halten den oberen Rand.",
+                        "The shade goes on up past the LED. Thin posts in the corners hold its upper edge.",
+                    )),
+                ));
+            }
         }
         rows.push(row(
             tr("Name", "Name"),
             Node::TextInput {
                 id: "name".into(),
                 value: s.name.clone(),
-                hint: Some(Project::new("", &s.spec, &s.source).title()),
+                hint: Some(Project { name: String::new(), ..self.project() }.title()),
                 multiline: false,
                 enabled: true,
                 live: false,
@@ -928,26 +1388,41 @@ impl Panel {
                 place.push(row("", small(tr("Vom Tisch bis zur Decke.", "From the table to the ceiling."))));
             }
         }
-        let sides = spec.sides.to_string();
-        let shapes = [("4", tr("Quadratisch", "Square")), ("0", tr("Rund", "Round"))]
-            .into_iter()
-            .chain([("3", tr("3 Seiten", "3 sides")), ("5", tr("5 Seiten", "5 sides"))])
-            .chain([
-                ("6", tr("6 Seiten", "6 sides")),
-                ("7", tr("7 Seiten", "7 sides")),
-                ("8", tr("8 Seiten", "8 sides")),
-            ]);
-        let mut shape = Vec::new();
-        // A corner lamp is always a diamond.
-        if !spec.cornered() {
+        let sides = if spec.pointed { "diamond".into() } else { spec.sides.to_string() };
+        let shapes = [
+            ("4", tr("Quadratisch", "Square")),
+            ("diamond", tr("Raute", "Diamond")),
+            ("0", tr("Rund", "Round")),
+            ("3", tr("3 Seiten", "3 sides")),
+            ("5", tr("5 Seiten", "5 sides")),
+            ("6", tr("6 Seiten", "6 sides")),
+            ("7", tr("7 Seiten", "7 sides")),
+            ("8", tr("8 Seiten", "8 sides")),
+        ];
+        let mut shape = vec![row(
+            tr("Form", "Shape"),
+            Node::Select { id: "sides".into(), options: choices(shapes), selected: sides, enabled: true },
+        )];
+        if spec.cornered() && spec.round() {
             shape.push(row(
-                tr("Form", "Shape"),
-                Node::Select { id: "sides".into(), options: choices(shapes), selected: sides, enabled: true },
+                "",
+                small(tr(
+                    "Ein runder Schirm besteht hier aus zwei Hälften. Druck sie mit adaptiver Schichthöhe. Bei aufwendigen Bildern helfen Stützen.",
+                    "A round shade comes in two halves here. Print them with adaptive layer height. Supports help with complex pictures.",
+                )),
             ));
         }
-        shape.push(row(tr("Breite", "Width"), self.number("width")));
+        let regular = spec.regular() && !s.free;
+        if regular {
+            shape.push(row(tr("Breite", "Width"), self.number("width")));
+        } else {
+            shape.push(row(tr("Breite", "Width"), self.number("free_width")));
+            let high = if ceiling { tr("Tiefe", "Depth") } else { tr("Höhe", "Height") };
+            shape.push(row(high, self.number("free_height")));
+        }
+        shape.push(row("", check("regular", tr("Form bleibt regelmäßig", "Keep the shape regular"), regular)));
         if ceiling {
-            shape.push(row(tr("Höhe", "Height"), self.number("disc_height")));
+            shape.push(row(tr("Schirmhöhe", "Shade height"), self.number("disc_height")));
         }
         shape.push(row(
             match spec.mode {
@@ -968,21 +1443,12 @@ impl Panel {
                     ),
                 ));
             }
-            // Dark all round the picture includes it.
-            if !spec.placement.surround {
+            let flat = spec.mode == Mode::Corner || !spec.one_piece && spec.hidden == 0.0;
+            if flat && !spec.round() {
                 shape.push(row(
-                    tr("Abdunkeln", "Black out"),
-                    check("blackout", tr("Licht nur durch das Bild", "Light only through the picture"), spec.blackout),
+                    tr("Zahlen", "Numbers"),
+                    check("side_numbers", tr("Seiten innen nummerieren", "Number the sides inside"), spec.side_numbers),
                 ));
-                if spec.blackout {
-                    shape.push(row(
-                        "",
-                        small(tr(
-                            "Der Schirm geht über die LED hinaus. Dünne Pfosten in den Ecken halten den oberen Rand.",
-                            "The shade goes on up past the LED. Thin posts in the corners hold its upper edge.",
-                        )),
-                    ));
-                }
             }
             if spec.mode == Mode::Wall {
                 shape.push(row(tr("Versteckt", "Hidden"), self.number("hidden")));
@@ -995,16 +1461,35 @@ impl Panel {
                 ));
             }
         }
-        let hole = num(spec.switch_hole, 0);
-        let mut parts = vec![
-            row(
-                tr("Strom", "Power"),
-                radio(
-                    "power",
-                    &[("battery", "2 × AA"), ("usb_c", "USB-C")],
-                    if spec.power == Power::UsbC { "usb_c" } else { "battery" },
-                ),
-            ),
+        let star = spec.led_kind == LedKind::Star;
+        let (cells, powers): (_, &[_]) = if star {
+            let cells = if spec.cells == Cells::Aa { "aa" } else { "aaa" };
+            (cells, &[("aaa", "3 × AAA"), ("aa", "3 × AA"), ("usb_c", "USB-C")])
+        } else {
+            ("battery", &[("battery", "2 × AA"), ("usb_c", "USB-C")])
+        };
+        let usb = spec.power == Power::UsbC;
+        let mut parts = vec![row(tr("Strom", "Power"), radio("power", powers, if usb { "usb_c" } else { cells }))];
+        if star {
+            parts.push(row(
+                "",
+                small(if usb {
+                    tr(
+                        "Der Stern braucht einen zweiten Widerstand, 47 Ω, sonst würde er seine Halterung schmelzen.",
+                        "The star needs a second resistor, 47 Ω, or it would melt its holder.",
+                    )
+                } else {
+                    tr(
+                        "Der Stern braucht drei Batterien und einen zweiten Widerstand, 33 Ω. AA halten mehr als doppelt so lange wie AAA, aber ihr Halter macht die Lampe breiter.",
+                        "The star needs three cells, and a second resistor, 33 Ω. AA cells last more than twice as long as AAA, but their holder makes the lamp wider.",
+                    )
+                }),
+            ));
+        }
+        if spec.power == Power::UsbC {
+            parts.extend(self.socket());
+        }
+        parts.extend([
             row(
                 "LED",
                 radio(
@@ -1024,23 +1509,12 @@ impl Panel {
                     tr("Eine weit strahlende LED mit zwei Beinchen.", "A wide-angle \"straw hat\" LED with two legs.")
                 }),
             ),
-            row(
-                tr("Drucktaster", "Push button"),
-                radio("switch", &[("12", "12 mm"), ("16", "16 mm"), ("19", "19 mm"), ("22", "22 mm")], &hole),
-            ),
-            row(tr("Sein Kopf", "Its head"), Node::row(vec![Node::label("Ø"), self.number("switch_head")])),
-            row(
-                "",
-                small(tr(
-                    "Miss deinen Taster nach: Der Schirm bekommt eine Öffnung dieser Größe.",
-                    "Measure yours: the shade gets an opening of this size.",
-                )),
-            ),
-            row(
-                tr("Magnete", "Magnets"),
-                check("magnets", tr("Schirme lassen sich wechseln", "Shades can be swapped"), spec.magnets),
-            ),
-        ];
+        ]);
+        parts.extend(self.switch());
+        parts.push(row(
+            tr("Magnete", "Magnets"),
+            check("magnets", tr("Schirme lassen sich wechseln", "Shades can be swapped"), spec.magnets),
+        ));
         if spec.magnets {
             parts.push(row(
                 "",
@@ -1086,7 +1560,7 @@ impl Panel {
                 ));
             }
         }
-        if !ceiling && spec.placement.layout == Layout::Flat {
+        if !ceiling && (spec.placement.layout == Layout::Flat || !s.pile.others.is_empty()) {
             let (id, note) = match spec.cover_picture {
                 CoverPicture::None => (
                     "none",
@@ -1123,6 +1597,18 @@ impl Panel {
                 ),
             ));
             parts.push(row("", small(note)));
+            if spec.cover_picture == CoverPicture::Inlay {
+                parts.push(row(tr("Wie tief", "How deep"), self.number("cover_depth")));
+                parts.push(row(
+                    "",
+                    small(tr(
+                        "Bei deckendem Filament reichen 0,6 mm. Lichtdurchlässiges und Leuchtfilament brauchen mehr. 3,2 mm gehen ganz durch.",
+                        "0.6 mm does for a dense filament. One that lets light through or glows needs more. 3.2 mm is right through.",
+                    )),
+                ));
+                let label = tr("Bild auch auf der Kappe in der Mitte", "Picture on the cap in the middle too");
+                parts.push(row("", check("cap_picture", label, spec.cap_picture)));
+            }
         }
         let mut out = vec![form("place", place), strong(tr("Schirm", "Shade")), form("shape", shape)];
         if s.more {
@@ -1155,44 +1641,55 @@ impl Panel {
         }
         out.extend([strong(tr("Sockel", "Base")), form("base", parts)]);
         out.push(Node::button("more", if s.more { tr("▾ Weniger", "▾ Less") } else { tr("▸ Mehr", "▸ More") }));
+        out.push(Node::Separator);
+        out.push(Node::button("reset", tr("Auf Standard zurücksetzen", "Reset to defaults")));
+        out.push(small(tr(
+            "Alle Einstellungen der Lampe, wie am Anfang. Deine Bilder bleiben.",
+            "All settings of the lamp, as at the start. Your pictures stay.",
+        )));
         out
     }
 
     /// Half the width and height of the wall the canvas shows, in mm.
     fn extent(&self) -> (f64, f64) {
         // From the settings alone, not from the preview: the scale must hold still during a drag.
-        let s = &self.state.spec;
+        let s = &self.project().spec;
+        let half = s.size()[0].max(s.size()[1]) / 2.0;
         let r = match s.mode {
-            Mode::Ceiling => (s.half - RIM) * (s.ceiling - s.led_height) / (s.disc_height - s.led_height),
+            Mode::Ceiling => (half - RIM) * (s.ceiling - s.led_height) / (s.disc_height - s.led_height),
             // Where the light ends to both sides, and some room to drag.
             Mode::Corner => s.seen(s.led_height, 0.0)[0] * 1.2,
-            Mode::Wall => s.half / (1.0 - s.reach),
+            Mode::Wall => half / (1.0 - s.reach),
         };
         // Wide and low, so the fields below stay in sight.
         (r * 2.0, r * 1.05)
     }
 
-    /// Where a ring's ground runs, as the engine lays it.
-    fn ground(&self) -> f64 {
-        let s = &self.state.spec;
-        if s.mode == Mode::Ceiling {
-            (s.half - DISC_PLAY - RIM) * (s.ceiling - s.led_height) / (s.disc_height - s.led_height)
-        } else {
-            s.seen(s.half / s.half_angle().cos() * s.led_height / (s.led_height - s.strip()), 0.0)[0]
-        }
-    }
-
-    /// The wall with the picture as it is wished for; the 3D view shows what the lamp makes of it.
+    /// The wall with the pictures as they are wished for; the 3D view shows what the lamp makes of them.
     fn canvas(&self, facts: Option<&Facts>) -> Node {
-        let s = &self.state.spec;
+        let project = self.project();
+        let s = &project.spec;
+        let all = project.all();
+        let g = Ground::of(s);
+        let ground = g.inner;
+        let several = all.len() > 1;
         let p = &s.placement;
-        let key = json!([self.state.source, p.invert, p.threshold, p.smooth, p.layout]).to_string();
+        // One picture is only read again when it looks different, several are put together anew.
+        let key = if several {
+            json!([all, s.mode, g.inner, g.middle, g.reach])
+        } else {
+            json!([all[0].source, p.invert, p.threshold, p.smooth, p.layout, p.surround])
+        }
+        .to_string();
         let mut drawn = self.drawn.borrow_mut();
         if drawn.as_ref().is_none_or(|d| d.0 != key) {
-            *drawn = self.state.source.quick().map(|q| (key, q.prepared(p)));
+            let read = all.iter().all(|l| l.source.quick().is_some());
+            *drawn = read.then(|| project.whole(layers::QUICK).ok()).flatten().map(|(spec, r)| {
+                let p = spec.placement;
+                (key, r.picture.prepared(&p), p)
+            });
         }
         let (rx, ry) = self.extent();
-        let ground = self.ground();
         let mut shapes = Vec::new();
         let none = || Stroke { width: 0.0, color: "#00000000".into() };
         let box_of = |x: f64, y: f64, w: f64, h: f64, fill: &str| Shape::Rect {
@@ -1204,7 +1701,8 @@ impl Panel {
             stroke: none(),
             id: None,
         };
-        if let Some((_, pic)) = drawn.as_ref() {
+        if let Some((_, pic, whole)) = drawn.as_ref() {
+            let p = if several { whole } else { p };
             const COLS: usize = 400;
             let cell = 2.0 * rx / COLS as f64;
             let rows = (2.0 * ry / cell).ceil() as usize;
@@ -1241,24 +1739,38 @@ impl Panel {
                 }
             }
         }
-        let at = |[x, y]: [f64; 2]| [(x + rx) as f32, (ry - y) as f32];
+        let at_wall = |[x, y]: [f64; 2]| [(x + rx) as f32, (ry - y) as f32];
         if s.mode == Mode::Corner {
             // Where the walls meet.
             let stroke = Stroke { width: 2.0, color: "#8a6f45".into() };
-            shapes.push(Shape::Line { points: vec![at([0.0, ry]), at([0.0, -ry])], stroke });
+            shapes.push(Shape::Line { points: vec![at_wall([0.0, ry]), at_wall([0.0, -ry])], stroke });
         }
         if let Some(f) = facts.filter(|f| f.reach.len() > 2) {
-            let mut reach: Vec<_> = f.reach.iter().map(|&[x, y]| at([x.clamp(-rx, rx), y.clamp(-ry, ry)])).collect();
+            let mut reach: Vec<_> =
+                f.reach.iter().map(|&[x, y]| at_wall([x.clamp(-rx, rx), y.clamp(-ry, ry)])).collect();
             reach.push(reach[0]);
             shapes.push(Shape::Line { points: reach, stroke: Stroke { width: 2.0, color: "#e07a2f".into() } });
         }
         let lamp = match facts.filter(|f| f.dead_zone.len() > 2) {
-            Some(f) => f.dead_zone.iter().map(|&p| at(p)).collect(),
+            Some(f) => f.dead_zone.iter().map(|&p| at_wall(p)).collect(),
             None => Vec::new(),
         };
         if !lamp.is_empty() {
             let stroke = Stroke { width: 1.5, color: "#c9bfae".into() };
             shapes.push(Shape::Polygon { points: lamp, fill: Some("#6d6459".into()), stroke });
+        }
+        if several {
+            // The chosen one last, above the others.
+            let (at, tall) = (self.state.pile.below, |l: &Layer| l.source.shown().map_or(1.0, |r| r.tall()));
+            for i in (0..all.len()).filter(|&i| i != at).chain([at]) {
+                let p = &all[i].placement.on;
+                if p.layout == Layout::Flat {
+                    let (width, color) = if i == at { (3.0, CHOSEN) } else { (1.0, "#a08a63") };
+                    let mut points: Vec<_> = layers::frame(p, tall(&all[i])).into_iter().map(at_wall).collect();
+                    points.push(points[0]);
+                    shapes.push(Shape::Line { points, stroke: Stroke { width, color: color.into() } });
+                }
+            }
         }
         Node::Canvas(Canvas {
             id: "wall".into(),
@@ -1311,14 +1823,6 @@ impl Panel {
             ));
         }
         rows.push(row(tr("Drehung", "Turn"), self.number("rotation")));
-        rows.push(row(
-            tr("Licht", "Light"),
-            check("invert", tr("Hell und dunkel tauschen", "Swap light and dark"), p.invert),
-        ));
-        rows.push(row(
-            "",
-            check("surround", tr("Alles um das Bild herum abdunkeln", "Darken all round the picture"), p.surround),
-        ));
         rows.push(row(tr("Dunkel ab", "Dark from"), self.number("threshold")));
         rows.push(row(tr("Glätten", "Smooth"), self.number("smooth")));
         rows.push(row(
@@ -1329,8 +1833,83 @@ impl Panel {
             )),
         ));
         let mut out = vec![self.canvas(facts), small(help)];
+        if !self.state.pile.others.is_empty() {
+            out.push(small(tr(
+                "Klick ein Bild an, um es zu bearbeiten: Das gewählte hat den blauen Rahmen.",
+                "Click a picture to work on it: the chosen one has the blue frame.",
+            )));
+        }
         out.push(form("position", rows));
         out
+    }
+
+    /// Which USB-C socket: one that is easy to buy, or its measures.
+    fn socket(&self) -> Vec<FormRow> {
+        let s = &self.state.spec;
+        let board = s.usb_mount == UsbMount::Board;
+        let rest = if board { [s.usb_length, 0.0] } else { [s.usb_height, s.usb_thickness] };
+        let is = SOCKETS.iter().find(|p| p.3 == s.usb_mount && p.4 == [s.usb_width, rest[0], rest[1]]);
+        let options: Vec<_> = SOCKETS.iter().map(|p| (p.0, tr(p.1, p.2))).collect();
+        let mut rows = vec![
+            row(tr("Buchse", "Socket"), radio("usb", &options, is.map_or("", |p| p.0))),
+            row(
+                "",
+                small(if board {
+                    tr(
+                        "Die Platine wird im Sockel auf eine Bank geklebt. Eine andere? Nimm die Art, die so aussieht, und stell ihre Maße ein.",
+                        "The board is glued onto a bench in the base. Another one? Pick the kind that looks like yours, then set its measures.",
+                    )
+                } else {
+                    tr(
+                        "Die Platte wird von oben in einen Schlitz geschoben, ohne Schrauben. Eine andere? Stell ihre Maße ein.",
+                        "The plate slides into a slot from above, no screws needed. Another one? Set its measures.",
+                    )
+                }),
+            ),
+            row(tr("Ihre Breite", "Its width"), self.number("usb_width")),
+        ];
+        if board {
+            rows.push(row(tr("Ihre Länge", "Its length"), self.number("usb_length")));
+        } else {
+            rows.push(row(tr("Ihre Höhe", "Its height"), self.number("usb_height")));
+            rows.push(row(tr("Ihre Dicke", "Its thickness"), self.number("usb_thickness")));
+        }
+        rows
+    }
+
+    fn switch(&self) -> Vec<FormRow> {
+        let s = &self.state.spec;
+        let slot = s.switch_kind == SwitchKind::Slot;
+        let kinds = [("button", tr("Rund", "Round")), ("slot", tr("Rechteckig", "Rectangular"))];
+        let mut rows =
+            vec![row(tr("Schalter", "Switch"), radio("switch_kind", &kinds, if slot { "slot" } else { "button" }))];
+        if slot {
+            rows.push(row(
+                tr("Ausschnitt", "Cutout"),
+                Node::row(vec![self.number("slot_width"), Node::label("×"), self.number("slot_height")]),
+            ));
+            rows.push(row(tr("Sein Rand", "Its edge"), self.number("slot_rim")));
+            rows.push(row(
+                "",
+                small(tr(
+                    "Wird in die Wand gedrückt und rastet ein, z. B. ein Wippschalter. Miss deinen nach: Breite und Höhe dessen, was in die Wand geht, und wie weit der Rand auf jeder Seite übersteht.",
+                    "Pushed into the wall, where it clicks in, such as a rocker switch. Measure yours: width and height of what goes into the wall, and how far its edge stands over on each side.",
+                )),
+            ));
+        } else {
+            let usual = [("6", "6 mm"), ("12", "12 mm"), ("16", "16 mm"), ("19", "19 mm"), ("22", "22 mm")];
+            rows.push(row(tr("Üblich", "Usual"), radio("switch", &usual, &s.switch_hole.to_string())));
+            rows.push(row(tr("Sein Loch", "Its hole"), Node::row(vec![Node::label("Ø"), self.number("switch_hole")])));
+            rows.push(row(tr("Sein Kopf", "Its head"), Node::row(vec![Node::label("Ø"), self.number("switch_head")])));
+            rows.push(row(
+                "",
+                small(tr(
+                    "Ein Drucktaster, der gedrückt bleibt, oder ein kleiner Kippschalter (meist 5 oder 6 mm). Miss den Kopf nach: Der Schirm bekommt eine Öffnung dieser Größe.",
+                    "A push button that stays in, or a small toggle switch (mostly 5 or 6 mm). Measure its head: the shade gets an opening of this size.",
+                )),
+            ));
+        }
+        rows
     }
 
     fn print_step(&self, facts: Option<&Facts>) -> Vec<Node> {
@@ -1355,7 +1934,14 @@ impl Panel {
             check("bridges", tr("Halten lose Stücke", "Hold loose pieces"), spec.bridges),
         ));
         if spec.bridges {
-            rows.push(row(tr("Stegbreite", "Bridge width"), self.number("bridge_width")));
+            rows.push(row(tr("Breitester Steg", "Widest bridge"), self.number("bridge_width")));
+            rows.push(row(
+                "",
+                small(tr(
+                    "Ein Steg ist erst so schmal wie die dünnste Linie und wird nur dort breiter, wo ein Teil es braucht.",
+                    "A bridge starts as narrow as the thinnest line and only gets wider where a piece needs it.",
+                )),
+            ));
             rows.push(row(
                 tr("Schwere Stücke", "Heavy pieces"),
                 check("braces", tr("Bekommen zusätzliche Stege", "Get extra bars"), spec.braces),
@@ -1468,16 +2054,49 @@ struct Number {
     step: f64,
 }
 
-/// Widths the shade can have: the electronics must fit in the base.
+/// Sockets that are easy to buy: id, German, English, kind, width and length; for a plate its height and thickness.
+const SOCKETS: [(&str, &str, &str, UsbMount, [f64; 3]); 3] = [
+    ("board_21", "Platine 21,5 × 12,5", "Board 21.5 × 12.5", UsbMount::Board, [21.5, 12.5, 0.0]),
+    ("board_20", "Platine 20 × 14", "Board 20 × 14", UsbMount::Board, [20.0, 14.0, 0.0]),
+    ("plate", "Zum Anschrauben 20 × 6,8", "Screw-on 20 × 6.8", UsbMount::Plate, [20.0, 6.8, 1.5]),
+];
+
+/// Width and height of the regular shape for each mm of `half`.
+fn even(s: &Spec) -> [f64; 2] {
+    Spec { half: 1.0, tall: 1.0, ..s.clone() }.size()
+}
+
+/// Widths a regular shade can have: the electronics must fit in the base.
 fn width_range(s: &Spec) -> (f64, f64) {
-    (base::least_half(s).ceil() * 2.0, 240.0)
+    let (k, least) = (even(s)[0], base::least_half(&Spec { tall: 1.0, ..s.clone() }).ceil());
+    ((least * k).ceil(), (120.0f64.max(least) * k).ceil())
+}
+
+/// The same for the width (0) or the height (1) of a shade that need not be regular.
+fn free_range(s: &Spec, k: usize) -> (f64, f64) {
+    let [lo, hi] = s.ranges()[k];
+    (lo.ceil(), hi.floor().max(lo.ceil()))
 }
 
 fn number(id: &str) -> Option<Number> {
     use Unit::{Degrees, Mm, None as Bare, Percent};
     let n = |unit, step, get, set, range| Some(Number { get, set, range, unit, step });
     match id {
-        "width" => n(Mm, 2.0, |s| s.half * 2.0, |s, v| s.half = v / 2.0, width_range),
+        // From the front, as a ruler shows it.
+        "width" => n(Mm, 2.0, |s| s.half * even(s)[0], |s, v| (s.half, s.tall) = (v / even(s)[0], 1.0), width_range),
+        "free_width" => n(
+            Mm,
+            2.0,
+            |s| s.size()[0],
+            |s, v| {
+                let high = s.half * s.tall;
+                s.half = v / even(s)[0];
+                s.tall = high / s.half;
+            },
+            |s| free_range(s, 0),
+        ),
+        "free_height" => n(Mm, 2.0, |s| s.size()[1], |s, v| s.tall = v / even(s)[1] / s.half, |s| free_range(s, 1)),
+        "cover_depth" => n(Mm, 0.2, |s| s.cover_depth, |s, v| s.cover_depth = v, |_| (0.6, COVER)),
         // The width as measured on the model.
         "outer" => n(
             Mm,
@@ -1504,6 +2123,27 @@ fn number(id: &str) -> Option<Number> {
         "hidden" => n(Percent, 5.0, |s| s.hidden * 100.0, |s, v| s.hidden = v / 100.0, |_| (0.0, 100.0)),
         "reach" => n(Percent, 1.0, |s| s.reach * 100.0, |s, v| s.reach = v / 100.0, |_| (60.0, 95.0)),
         "thickness" => n(Mm, 0.1, |s| s.thickness, |s, v| s.thickness = v, |_| (0.8, 4.0)),
+        // The head keeps what it stands over.
+        "switch_hole" => n(
+            Mm,
+            0.1,
+            |s| s.switch_hole,
+            |s, v| (s.switch_head, s.switch_hole) = (s.switch_head + v - s.switch_hole, v),
+            |_| (4.0, 22.0),
+        ),
+        "slot_width" => n(Mm, 0.1, |s| s.slot_width, |s, v| s.slot_width = v, |_| (4.0, 30.0)),
+        "slot_height" => n(Mm, 0.1, |s| s.slot_height, |s, v| s.slot_height = v, |_| (3.0, 22.0)),
+        "slot_rim" => n(Mm, 0.1, |s| s.slot_rim, |s, v| s.slot_rim = v, |_| (0.3, 4.0)),
+        "usb_width" => n(
+            Mm,
+            0.1,
+            |s| s.usb_width,
+            |s, v| s.usb_width = v,
+            |s| (if s.usb_mount == UsbMount::Plate { 16.0 } else { 12.0 }, 30.0),
+        ),
+        "usb_length" => n(Mm, 0.1, |s| s.usb_length, |s, v| s.usb_length = v, |_| (8.0, 25.0)),
+        "usb_height" => n(Mm, 0.1, |s| s.usb_height, |s, v| s.usb_height = v, |_| (4.0, 14.0)),
+        "usb_thickness" => n(Mm, 0.1, |s| s.usb_thickness, |s, v| s.usb_thickness = v, |_| (0.8, 3.0)),
         "switch_head" => {
             n(Mm, 0.1, |s| s.switch_head, |s, v| s.switch_head = v, |s| (s.switch_hole + 0.5, s.switch_hole + 8.0))
         }
@@ -1566,11 +2206,15 @@ fn number(id: &str) -> Option<Number> {
         ),
         "smooth" => n(Bare, 1.0, |s| s.placement.smooth, |s, v| s.placement.smooth = v.round(), |_| (0.0, 30.0)),
         "min_width" => n(Mm, 0.1, |s| s.min_width, |s, v| s.min_width = v, |_| (0.4, 3.0)),
-        "bridge_width" => n(Mm, 0.1, |s| s.bridge_width, |s, v| s.bridge_width = v, |_| (0.4, 4.0)),
+        "bridge_width" => n(Mm, 0.1, |s| s.bridge_width, |s, v| s.bridge_width = v, |_| (0.4, 6.0)),
         "load" => n(Bare, 1.0, |s| s.load, |s, v| s.load = v.round(), |_| (1.0, 60.0)),
         "clearance" => n(Mm, 0.05, |s| s.clearance, |s, v| s.clearance = v, |_| (0.0, 0.6)),
         _ => None,
     }
+}
+
+fn full() -> &'static str {
+    tr("Mehr Bilder passen nicht auf eine Lampe.", "That is as many pictures as one lamp can take.")
 }
 
 fn pick_folder() -> Effect {
